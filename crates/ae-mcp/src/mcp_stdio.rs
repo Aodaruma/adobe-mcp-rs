@@ -19,6 +19,8 @@ const MAX_JSX_BYTES: usize = 1_048_576;
 const DIAGNOSTIC_CONFIG_FILE: &str = "ae_mcp_debug_config.json";
 const DIAGNOSTIC_LOG_FILE: &str = "ae_mcp_debug.log";
 const SCHEDULER_DIAGNOSTIC_FILE: &str = "ae_mcp_scheduler_diagnostic.json";
+const PANEL_DIAGNOSTIC_FILE: &str = "ae_mcp_panel_diagnostic.json";
+const PANEL_DIAGNOSTIC_READ_BYTES: u64 = 64 * 1024;
 const DIAGNOSTIC_LOG_READ_BYTES: u64 = 1_048_576;
 const DIAGNOSTIC_INACTIVE_INSTANCE_LIMIT: usize = 10;
 
@@ -865,6 +867,28 @@ fn compact_instance_diagnostics(mut instances: Value) -> Value {
     instances
 }
 
+fn read_panel_diagnostic(root: &Path, path: &Path) -> Result<Value> {
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(error) => return Err(error).context("failed to resolve panel diagnostic"),
+    };
+    anyhow::ensure!(
+        path.starts_with(root.canonicalize()?),
+        "panel diagnostic must remain inside the bridge root"
+    );
+    anyhow::ensure!(path.is_file(), "panel diagnostic is not a regular file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(PANEL_DIAGNOSTIC_READ_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= PANEL_DIAGNOSTIC_READ_BYTES,
+        "panel diagnostic exceeds 64 KiB"
+    );
+    serde_json::from_slice(&bytes).context("failed to parse panel diagnostic")
+}
+
 fn get_bridge_diagnostics_tool(cfg: &AppConfig, args: Value) -> Result<Value> {
     let tail_lines = args.get("tailLines").and_then(Value::as_u64).unwrap_or(40);
     if tail_lines > 200 {
@@ -907,6 +931,13 @@ fn get_bridge_diagnostics_tool(cfg: &AppConfig, args: Value) -> Result<Value> {
     } else {
         Value::Null
     };
+    // A malformed manual snapshot must not hide scheduler/connection evidence.
+    let panel_path = cfg.bridge.root_dir.join(PANEL_DIAGNOSTIC_FILE);
+    let (panel_diagnostic, panel_diagnostic_error) =
+        match read_panel_diagnostic(&cfg.bridge.root_dir, &panel_path) {
+            Ok(value) => (value, None),
+            Err(error) => (Value::Null, Some(error.to_string())),
+        };
     let instances = compact_instance_diagnostics(
         daemon_core::call_daemon(cfg, json!({ "op": "listInstances" }), cfg.result_timeout_ms)
             .unwrap_or_else(|error| {
@@ -930,6 +961,9 @@ fn get_bridge_diagnostics_tool(cfg: &AppConfig, args: Value) -> Result<Value> {
         "logTail": log_tail,
         "schedulerDiagnosticPath": scheduler_path,
         "schedulerDiagnostic": scheduler_diagnostic,
+        "panelDiagnosticPath": panel_path,
+        "panelDiagnostic": panel_diagnostic,
+        "panelDiagnosticError": panel_diagnostic_error,
         "instances": instances
     }))
 }
@@ -1507,6 +1541,53 @@ mod tests {
 
         let _ = fs::remove_file(outside_log);
         let _ = fs::remove_dir_all(PathBuf::from(root));
+    }
+
+    #[test]
+    fn panel_diagnostics_preserve_manual_outcomes_and_bound_file_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "ae-mcp-panel-diagnostics-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let bridge_root = root.join("bridge");
+        let path = bridge_root.join(PANEL_DIAGNOSTIC_FILE);
+        assert_eq!(
+            read_panel_diagnostic(&bridge_root, &path).unwrap(),
+            Value::Null
+        );
+        fs::create_dir_all(&bridge_root).unwrap();
+        let snapshot = json!({
+            "action": "restart-returned",
+            "outcome": "Deferred: callback/request active",
+            "state": { "callbackActive": true, "runtimeId": "same-runtime" }
+        });
+        fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            read_panel_diagnostic(&bridge_root, &path).unwrap(),
+            snapshot
+        );
+        let outside_path = root.join(PANEL_DIAGNOSTIC_FILE);
+        fs::copy(&path, &outside_path).unwrap();
+        assert!(read_panel_diagnostic(&bridge_root, &outside_path)
+            .unwrap_err()
+            .to_string()
+            .contains("inside the bridge root"));
+        assert!(read_panel_diagnostic(&bridge_root, &bridge_root)
+            .unwrap_err()
+            .to_string()
+            .contains("regular file"));
+        fs::write(&path, "{broken").unwrap();
+        assert!(read_panel_diagnostic(&bridge_root, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("parse"));
+        fs::write(&path, vec![b' '; PANEL_DIAGNOSTIC_READ_BYTES as usize + 1]).unwrap();
+        assert!(read_panel_diagnostic(&bridge_root, &path)
+            .unwrap_err()
+            .to_string()
+            .contains("64 KiB"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
