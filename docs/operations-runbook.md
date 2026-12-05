@@ -103,7 +103,9 @@ macOS 版 CLI に Windows 用 `autostart` は存在しない。
 
 binaryをコピーしても稼働中のdaemon / stdioは旧版のまま。JSXを配置しても起動済みAEのruntimeは旧版のままなので、配置版と稼働版を区別する。daemonは`ping.version` / `processId`、AEは`ae_mcp_bootstrap.json.runtimeVersion`と新しいinstanceのheartbeatを照合する。
 
-AE 0.5.1 bridgeは`undoGroup:false`を解釈しない。0.5.3には外側の`endUndoGroup()`を重ねない修正があるが、任意JSXのUndo安全性全体を保証するものではない。作業を保存して通常再起動した後、使い捨てprojectで単純編集、throw、user側Undo group、`undoGroup:false`、import、renderを分けて確認する。既存の`run-bridge-test`はeffectを変更するため、制作projectの疎通確認に使わない。
+AE bridge v0.5.1は`undoGroup:false`を解釈しない。v0.5.3は既定で`app.beginUndoGroup(description)`を試み、開始に成功した場合だけ、JSXが例外を投げても`finally`で`app.endUndoGroup()`を試みる。JSX側でUndo groupを管理する場合は`undoGroup:false`でbridge側のグループ化を無効にする。bridgeは失敗したJSXの変更を自動で取り消さない。
+
+作業を保存して通常再起動した後、使い捨てprojectで単純編集、throw、user側Undo group、`undoGroup:false`、import、renderを分けて確認する。既存の`run-bridge-test`はeffectを変更するため、制作projectの疎通確認に使わない。
 
 ### 日常監視
 

@@ -376,15 +376,9 @@ function main(args, mcp) {
 
 ## Undo / Redo
 
-`run-jsx` / `run-jsx-file` は既定で `app.beginUndoGroup(description)` を呼ぶ。AEは単一のUndo groupをスクリプト呼び出し終了時に自動で閉じるため、bridgeから `app.endUndoGroup()` は呼ばない。これにより、ユーザーJSX内のネストまたは自己管理されたUndo groupと外側の明示終了が競合して `undo group mismatch` になることを避ける。
+`run-jsx` / `run-jsx-file` は既定で `app.beginUndoGroup(description)` を試みる。開始に成功した場合だけ、JSXが例外を投げても `finally` で `app.endUndoGroup()` を試みる。Undo groupを自己管理するJSXは `undoGroup:false` を指定する。
 
-```javascript
-app.beginUndoGroup(description);
-// user JSX
-// AE closes the group when the scheduled script invocation returns.
-```
-
-これにより、AEのUndo stack上では1つの操作としてまとまりやすくなる。
+これはAEのUndo stack上で編集をまとめるための処理であり、JSXが失敗したときに変更を自動で取り消すものではない。
 
 注意:
 
