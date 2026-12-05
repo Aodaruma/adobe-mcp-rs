@@ -1,7 +1,8 @@
 param(
     [string]$OutputDir = ".\dist\windows",
     [switch]$RequireMsi,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Sign
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,6 +71,7 @@ if (-not $output) {
     $output = Resolve-Path $OutputDir
 }
 
+$signingDir = $null
 Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {
@@ -184,7 +186,21 @@ try {
         [IO.Compression.ZipFile]::CreateFromDirectory($ccxSource, (Join-Path $stageDir "$hostName-mcp-bridge.ccx"))
     }
 
-    $zipPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.zip"
+    $finalZipPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.zip"
+    $finalMsiPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.msi"
+    $zipPath = $finalZipPath
+    $msiPath = $finalMsiPath
+    if ($Sign) {
+        $signingDir = (New-Item -ItemType Directory -Path (Join-Path $output ([IO.Path]::GetRandomFileName()))).FullName
+        $zipPath = Join-Path $signingDir "bundle.zip"
+        $msiPath = Join-Path $signingDir "installer.msi"
+
+        # Both WiX and Compress-Archive must read the signed executables.
+        $signScript = Join-Path $PSScriptRoot "sign-windows.ps1"
+        $executables = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter "*.exe")
+        & $signScript -Path $executables.FullName
+    }
+
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
     Write-Host "Created archive: $zipPath"
@@ -192,7 +208,7 @@ try {
     $wixCmd = Find-WixCommand
     if (-not $wixCmd) {
         $msg = "WiX CLI (wix) is not installed; skipped MSI generation."
-        if ($RequireMsi) {
+        if ($RequireMsi -or $Sign) {
             throw $msg
         }
         Write-Warning $msg
@@ -200,7 +216,6 @@ try {
     }
 
     $wxsPath = Join-Path $output "ae-mcp.wxs"
-    $msiPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.msi"
     $licenseRtfPath = Join-Path $output "license.rtf"
     $licenseText = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "LICENSE")
     ConvertTo-RtfEscapedText -Text $licenseText | Set-Content -LiteralPath $licenseRtfPath -Encoding ASCII
@@ -513,10 +528,33 @@ try {
     }
     Write-Host "Created MSI: $msiPath"
 
-    Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath, $zipPath |
+    if ($Sign) {
+        & $signScript -Path $msiPath
+
+        $extractDir = Join-Path $signingDir "extracted"
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir
+        $archivedExecutables = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter "*.exe")
+        if ($archivedExecutables.Count -ne $executables.Count) {
+            throw "Expected $($executables.Count) executables in the ZIP, found $($archivedExecutables.Count)."
+        }
+        foreach ($exe in $archivedExecutables) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+            if ($signature.Status -ne "Valid") {
+                throw "ZIP executable signature is not valid for $($exe.Name): $($signature.Status)"
+            }
+        }
+
+        Move-Item -LiteralPath $zipPath -Destination $finalZipPath -Force
+        Move-Item -LiteralPath $msiPath -Destination $finalMsiPath -Force
+    }
+
+    Get-FileHash -Algorithm SHA256 -LiteralPath $finalMsiPath, $finalZipPath |
         ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
         Set-Content -LiteralPath (Join-Path $output "SHA256SUMS.txt") -Encoding ASCII
 }
 finally {
     Pop-Location
+    if ($signingDir) {
+        Remove-Item -LiteralPath $signingDir -Recurse -Force
+    }
 }

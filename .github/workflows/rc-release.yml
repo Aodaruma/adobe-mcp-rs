@@ -81,11 +81,6 @@ jobs:
           dotnet tool install --global wix --version 5.*
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build Windows installer artifacts
-        shell: pwsh
-        run: |
-          .\scripts\package-windows.ps1 -OutputDir .\dist\windows -RequireMsi
-
       - name: Decode signing certificate
         if: ${{ steps.signing.outputs.mode == 'signed' }}
         shell: pwsh
@@ -95,12 +90,12 @@ jobs:
           [IO.File]::WriteAllBytes($path, $bytes)
           "WIN_SIGN_PFX_PATH=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Sign Windows artifacts
-        if: ${{ steps.signing.outputs.mode == 'signed' }}
+      - name: Build Windows installer artifacts
         shell: pwsh
+        env:
+          WINDOWS_SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
-          $timestamp = if ($env:WIN_SIGN_TIMESTAMP_URL) { $env:WIN_SIGN_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
-          .\scripts\sign-windows.ps1 -ArtifactDir .\dist\windows -PfxPath $env:WIN_SIGN_PFX_PATH -PfxPassword $env:WIN_SIGN_PFX_PASSWORD -TimestampUrl $timestamp
+          .\scripts\package-windows.ps1 -OutputDir .\dist\windows -RequireMsi -Sign:($env:WINDOWS_SIGNING_MODE -eq 'signed')
 
       - name: Label unsigned Windows artifacts
         if: ${{ steps.signing.outputs.mode == 'unsigned' }}
@@ -116,6 +111,9 @@ jobs:
             }
             Move-Item -LiteralPath $entry.Key -Destination $entry.Value
           }
+          Get-FileHash -Algorithm SHA256 -LiteralPath @($renames.Values) |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -LiteralPath .\dist\windows\SHA256SUMS.txt -Encoding ASCII
 
       - name: Upload Windows RC artifacts
         uses: actions/upload-artifact@v7

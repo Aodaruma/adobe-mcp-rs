@@ -20,12 +20,15 @@ Stage 6 では、配布物の信頼性向上のため以下を実施します。
 ## 2.1 ローカル実行
 
 ```powershell
-.\scripts\sign-windows.ps1 -ArtifactDir .\dist\windows -PfxPath <path-to-pfx> -PfxPassword <password>
+# Set WIN_SIGN_PFX_PATH and WIN_SIGN_PFX_PASSWORD in the process environment first.
+.\scripts\package-windows.ps1 -OutputDir .\dist\windows-signed -RequireMsi -Sign
 ```
+
+ステージングしたすべての `.exe` を署名してから ZIP と MSI を作り、MSI 本体も署名します。ZIP を展開して全 `.exe` の Authenticode 署名が `Valid` であり、MSI の署名検証にも成功した場合に、通常名の成果物と SHA-256 を出力します。
 
 必要条件:
 
-1. `signtool.exe` が利用可能
+1. `signtool.exe` と WiX CLI が利用可能
 2. PFX証明書とパスワード
 
 ## 2.2 CIシークレット
