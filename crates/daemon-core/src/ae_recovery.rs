@@ -1,5 +1,5 @@
 //! Recover idle AE 2025 schedulers outside scheduleTask, which can stop in its entirety.
-//! It requires an existing AE process and never dispatches user code or releases uncertain requests.
+//! Recovery never dispatches user code. The separate broker exit probe only reports OS-confirmed exit.
 use super::*;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
@@ -12,10 +12,33 @@ use windows::WindowsHost;
 #[cfg(not(test))]
 pub(super) use windows::track_host_exit;
 
-fn supports_process_lifetime_tracking(instance: &HostInstance) -> bool {
+type HostExitProbe = Box<dyn Fn() -> bool + Send>;
+
+fn is_headless_ae(instance: &HostInstance) -> bool {
     instance.host_id == "aftereffects"
         && instance.bridge_runtime == "extendscript-startup"
         && instance.lifecycle_mode.as_deref() == Some("startup-headless")
+}
+
+fn select_host_exit_probe(
+    instance: &HostInstance,
+    exact: Option<HostExitProbe>,
+    all_ae_processes_exited: impl Fn() -> Result<bool> + Send + 'static,
+) -> Option<HostExitProbe> {
+    if exact.is_some() {
+        return exact;
+    }
+    if !is_headless_ae(instance) {
+        return None;
+    }
+    // A missing exact binding is expected with multiple AE versions. Keep the
+    // uncertain request until a complete OS inventory proves that every AE
+    // process has exited. A stale heartbeat or failed inventory is not proof.
+    Some(Box::new(move || all_ae_processes_exited().unwrap_or(false)))
+}
+
+fn supports_process_lifetime_tracking(instance: &HostInstance) -> bool {
+    is_headless_ae(instance)
         && instance
             .app_version
             .as_deref()

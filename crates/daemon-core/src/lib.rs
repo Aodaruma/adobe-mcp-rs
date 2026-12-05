@@ -580,8 +580,8 @@ fn handle_run_command(state: &Arc<DaemonState>, request: DaemonRequest) -> Resul
         target,
         // Only the client wait below is bounded. Host execution cannot be
         // stopped by that timeout, so the worker must retain its FIFO slot and
-        // global read/write guard until the host returns a result or the exact
-        // associated host process is positively known to have exited.
+        // global read/write guard until the host returns a result or the OS
+        // confirms the target exited (including a complete absence of AE).
         timeout: Duration::MAX,
         poll_interval: Duration::from_millis(poll_interval_ms),
         retention_seconds,
