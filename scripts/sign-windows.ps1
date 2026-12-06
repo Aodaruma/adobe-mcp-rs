@@ -1,8 +1,8 @@
 param(
-    [string]$ArtifactDir = ".\dist\windows",
+    [Parameter(Mandatory = $true)][string[]]$Path,
     [string]$PfxPath = $env:WIN_SIGN_PFX_PATH,
     [string]$PfxPassword = $env:WIN_SIGN_PFX_PASSWORD,
-    [string]$TimestampUrl = "http://timestamp.digicert.com"
+    [string]$TimestampUrl = $env:WIN_SIGN_TIMESTAMP_URL
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,17 +29,17 @@ function Get-SignToolPath {
     return $null
 }
 
-if (!(Test-Path $ArtifactDir)) {
-    throw "Artifact directory not found: $ArtifactDir"
-}
 if ([string]::IsNullOrWhiteSpace($PfxPath)) {
     throw "PFX path is not set. Pass -PfxPath or WIN_SIGN_PFX_PATH."
 }
-if (!(Test-Path $PfxPath)) {
+if (!(Test-Path -LiteralPath $PfxPath -PathType Leaf)) {
     throw "PFX file not found: $PfxPath"
 }
 if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
     throw "PFX password is empty. Pass -PfxPassword or WIN_SIGN_PFX_PASSWORD."
+}
+if ([string]::IsNullOrWhiteSpace($TimestampUrl)) {
+    $TimestampUrl = "http://timestamp.digicert.com"
 }
 
 $signtool = Get-SignToolPath
@@ -47,31 +47,23 @@ if (-not $signtool) {
     throw "signtool.exe was not found. Install Windows SDK or Visual Studio Build Tools."
 }
 
-$targets = Get-ChildItem -Path $ArtifactDir -Recurse -File |
-    Where-Object { $_.Extension -in @(".exe", ".msi") }
-
-if ($targets.Count -eq 0) {
-    throw "No .exe or .msi files found under $ArtifactDir"
-}
-
-foreach ($file in $targets) {
-    Write-Host "Signing: $($file.FullName)"
+foreach ($file in (Resolve-Path -LiteralPath $Path)) {
+    Write-Host "Signing: $($file.Path)"
     & $signtool sign `
         /fd SHA256 `
         /f $PfxPath `
         /p $PfxPassword `
         /tr $TimestampUrl `
         /td SHA256 `
-        $file.FullName
+        $file.Path
     if ($LASTEXITCODE -ne 0) {
-        throw "signtool sign failed for $($file.FullName)"
+        throw "signtool sign failed for $($file.Path)"
     }
 
-    & $signtool verify /pa $file.FullName
+    & $signtool verify /pa $file.Path
     if ($LASTEXITCODE -ne 0) {
-        throw "signtool verify failed for $($file.FullName)"
+        throw "signtool verify failed for $($file.Path)"
     }
 }
 
 Write-Host "Windows signing completed."
-

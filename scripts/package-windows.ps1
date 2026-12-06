@@ -1,7 +1,8 @@
 param(
     [string]$OutputDir = ".\dist\windows",
     [switch]$RequireMsi,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Sign
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,8 +71,25 @@ if (-not $output) {
     $output = Resolve-Path $OutputDir
 }
 
+$zipName = "adobe-mcp-rs-windows-x86_64.zip"
+$msiName = "adobe-mcp-rs-windows-x86_64.msi"
+$checksumName = "SHA256SUMS.txt"
+$signingDir = $null
 Push-Location $repoRoot
 try {
+    $packageDir = $output
+    if ($Sign) {
+        $publishFiles = @("README-beta.txt", "ae-mcp.wxs", "license.rtf", $zipName, $msiName, $checksumName)
+        foreach ($name in ($publishFiles + "stage")) {
+            $path = Join-Path $output $name
+            if (Test-Path -LiteralPath $path) {
+                throw "Windows signing output already exists: $path. Use a new -OutputDir."
+            }
+        }
+        $signingDir = (New-Item -ItemType Directory -Path (Join-Path $output ([IO.Path]::GetRandomFileName()))).FullName
+        $packageDir = $signingDir
+    }
+
     if (-not $SkipBuild) {
         Write-Host "Building release binaries..."
         Invoke-NativeChecked -FilePath "cargo" -ArgumentList @("build", "--release", "--locked", "-p", "adobe-mcp-app", "-p", "ae-mcp", "-p", "pr-mcp", "-p", "ps-mcp", "-p", "ai-mcp", "-p", "id-mcp")
@@ -138,10 +156,10 @@ try {
         throw "InDesign bridge installer not found: $indesignInstallerScriptPath"
     }
 
-    $stageDir = Join-Path $output "stage"
+    $stageDir = Join-Path $packageDir "stage"
     if (Test-Path -LiteralPath $stageDir) {
         $resolvedStage = (Resolve-Path -LiteralPath $stageDir).Path
-        if (-not $resolvedStage.StartsWith(([string]$output).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        if ($Sign -or -not $resolvedStage.StartsWith(([string]$packageDir).TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
             ((Get-Item -LiteralPath $stageDir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Unsafe staging directory: $resolvedStage"
         }
@@ -152,7 +170,7 @@ try {
     Copy-Item (Join-Path $repoRoot "assets\icons\adobe-mcp.ico") $stageDir -Force
     Copy-Item (Join-Path $repoRoot "scripts\install-desktop-integration.ps1") $stageDir -Force
     Copy-Item (Join-Path $repoRoot "docs\windows-beta.md") (Join-Path $stageDir "README-beta.txt") -Force
-    Copy-Item (Join-Path $repoRoot "docs\windows-beta.md") (Join-Path $output "README-beta.txt") -Force
+    Copy-Item (Join-Path $repoRoot "docs\windows-beta.md") (Join-Path $packageDir "README-beta.txt") -Force
     Copy-Item (Join-Path $repoRoot "LICENSE") $stageDir -Force
     Copy-Item $exePath (Join-Path $stageDir "ae-mcp.exe") -Force
     Copy-Item $prExePath (Join-Path $stageDir "pr-mcp.exe") -Force
@@ -184,7 +202,15 @@ try {
         [IO.Compression.ZipFile]::CreateFromDirectory($ccxSource, (Join-Path $stageDir "$hostName-mcp-bridge.ccx"))
     }
 
-    $zipPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.zip"
+    $zipPath = Join-Path $packageDir $zipName
+    $msiPath = Join-Path $packageDir $msiName
+    if ($Sign) {
+        # Both WiX and Compress-Archive must read the signed executables.
+        $signScript = Join-Path $PSScriptRoot "sign-windows.ps1"
+        $executables = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter "*.exe")
+        & $signScript -Path $executables.FullName
+    }
+
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
     Write-Host "Created archive: $zipPath"
@@ -192,16 +218,15 @@ try {
     $wixCmd = Find-WixCommand
     if (-not $wixCmd) {
         $msg = "WiX CLI (wix) is not installed; skipped MSI generation."
-        if ($RequireMsi) {
+        if ($RequireMsi -or $Sign) {
             throw $msg
         }
         Write-Warning $msg
         return
     }
 
-    $wxsPath = Join-Path $output "ae-mcp.wxs"
-    $msiPath = Join-Path $output "adobe-mcp-rs-windows-x86_64.msi"
-    $licenseRtfPath = Join-Path $output "license.rtf"
+    $wxsPath = Join-Path $packageDir "ae-mcp.wxs"
+    $licenseRtfPath = Join-Path $packageDir "license.rtf"
     $licenseText = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "LICENSE")
     ConvertTo-RtfEscapedText -Text $licenseText | Set-Content -LiteralPath $licenseRtfPath -Encoding ASCII
 
@@ -532,10 +557,48 @@ $($photoshopUxpIconRefs -join "`n")
     }
     Write-Host "Created MSI: $msiPath"
 
+    if ($Sign) {
+        & $signScript -Path $msiPath
+
+        $extractDir = Join-Path $signingDir "extracted"
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir
+        $archivedExecutables = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter "*.exe")
+        if ($archivedExecutables.Count -ne $executables.Count) {
+            throw "Expected $($executables.Count) executables in the ZIP, found $($archivedExecutables.Count)."
+        }
+        foreach ($exe in $archivedExecutables) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+            if ($signature.Status -ne "Valid") {
+                throw "ZIP executable signature is not valid for $($exe.Name): $($signature.Status)"
+            }
+        }
+    }
+
     Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath, $zipPath |
         ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
-        Set-Content -LiteralPath (Join-Path $output "SHA256SUMS.txt") -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $packageDir $checksumName) -Encoding ASCII
+
+    if ($Sign) {
+        $published = [Collections.Generic.List[string]]::new()
+        try {
+            foreach ($name in $publishFiles) {
+                $destination = Join-Path $output $name
+                [IO.File]::Move((Join-Path $packageDir $name), $destination)
+                $published.Add($destination)
+            }
+            [IO.Directory]::Move($stageDir, (Join-Path $output "stage"))
+        }
+        catch {
+            foreach ($path in $published) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Continue
+            }
+            throw "Could not publish signed Windows artifacts. Use a new -OutputDir. $($_.Exception.Message)"
+        }
+    }
 }
 finally {
     Pop-Location
+    if ($signingDir) {
+        Remove-Item -LiteralPath $signingDir -Recurse -Force
+    }
 }
