@@ -427,7 +427,8 @@ function cepFixture({brokerReady = true, timer = false} = {}) {
     f.context.app.project.numItems = 1;
     f.context.app.project.item = function () { reads++; return comp; };
     const config = {hostId: 'aftereffects', transport: 'websocket', protocolVersion: 1,
-        url: 'ws://localhost:48655/ae-cep', token: 'a'.repeat(64)};
+        auth: 'hmac-sha256-v1', url: 'ws://localhost:48655/ae-cep', token: 'a'.repeat(64)};
+    const crypto = require('node:crypto');
     const sockets = [], delayed = [], evalCalls = [], timeouts = [], intervals = [];
     let delayRead = false;
     class Socket {
@@ -436,7 +437,24 @@ function cepFixture({brokerReady = true, timer = false} = {}) {
         send(data) { this.sent.push(JSON.parse(data)); }
         give(packet) { this.onmessage({data: JSON.stringify(packet)}); }
         close() { if (this.readyState !== 3) { this.readyState = 3; this.onclose(); } }
-        welcome() { this.open(); this.give({type: 'welcome', protocolVersion: 1, maxResultBytes: 1024 * 1024}); }
+        challenge(token = config.token) {
+            const hello = this.sent[0];
+            const serverNonce = crypto.randomBytes(32).toString('hex');
+            const makeProof = role => crypto.createHmac('sha256', token)
+                .update(['ae-cep/1', role, hello.clientNonce, hello.sessionId, hello.instance.instanceId,
+                    hello.instance.runtimeId, serverNonce].join('|')).digest('hex');
+            this.give({type: 'challenge', protocolVersion: 1, clientNonce: hello.clientNonce,
+                serverNonce, proof: makeProof('broker')});
+            return makeProof('cep');
+        }
+        welcome() {
+            this.open();
+            assert(!JSON.stringify(this.sent[0]).includes(config.token));
+            const expected = this.challenge();
+            assert.equal(this.sent[1].type, 'authenticate');
+            assert.equal(this.sent[1].proof, expected);
+            this.give({type: 'welcome', protocolVersion: 1, maxResultBytes: 1024 * 1024});
+        }
     }
     const sandbox = {
         __dirname: extension, Date: f.context.Date, Buffer, console: {warn() {}},
@@ -521,7 +539,13 @@ test('CEP allows one correlated read and reconnects with only its retained resul
     cep.delayed.shift()();
     assert.equal(cep.reads(), 1);
     cep.tick();
-    const resumed = cep.sockets[1];
+    const unverified = cep.sockets[1];
+    unverified.open();
+    unverified.give({type: 'welcome', protocolVersion: 1, maxResultBytes: 1024 * 1024});
+    assert.equal(unverified.readyState, 3);
+    assert.deepEqual(unverified.sent.map(packet => packet.type), ['hello'], 'no retained result before broker proof');
+    cep.tick();
+    const resumed = cep.sockets[2];
     resumed.welcome();
     assert.equal(resumed.sent[0].sessionId, command.sessionId);
     const {result, type} = resumed.sent.at(-1);
@@ -538,6 +562,24 @@ test('CEP allows one correlated read and reconnects with only its retained resul
     assert(![...cep.f.files.keys()].some(file => /heartbeat|ae_command|ae_mcp_result/.test(file)));
 });
 
+test('CEP rejects a bad broker proof, and does not call AE from an unauthenticated connection', () => {
+    const cep = cepFixture();
+    const peer = cep.sockets[0];
+    peer.open();
+    assert(!JSON.stringify(peer.sent[0]).includes('a'.repeat(64)));
+    peer.challenge('b'.repeat(64));
+    assert.equal(peer.readyState, 3);
+    assert.equal(peer.sent.length, 1);
+
+    cep.tick();
+    const noProof = cep.sockets[1];
+    noProof.open();
+    noProof.give(cep.command('before-auth'));
+    assert.equal(noProof.readyState, 3);
+    assert.equal(cep.evalCalls.length, 1, 'the only AE call was bootstrap');
+    assert.equal(cep.reads(), 0);
+});
+
 test('AE rejects late and out-of-scope entries before reading, including after an explicit stop', () => {
     const cep = cepFixture();
     cep.sockets[0].welcome();
@@ -549,6 +591,7 @@ test('AE rejects late and out-of-scope entries before reading, including after a
     cep.f.elapse(5001);
     cep.delayed.shift()();
     assert.equal(cep.sockets[0].sent.at(-1).result.notStarted, true);
+    assert.equal(cep.sockets[0].sent.at(-1).result.refusalReason, 'expired');
     cep.f.context.app.project.renderQueue.rendering = true;
     const busy = cep.command('render');
     assert.match(JSON.parse(bridge.read(busy)).message, /render state/);

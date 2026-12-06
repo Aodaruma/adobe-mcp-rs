@@ -216,6 +216,7 @@ impl MockHost {
             command_file: dir.join(host.command_file_name).display().to_string(),
             result_file: dir.join(host.result_file_name).display().to_string(),
             last_heartbeat_at: timestamp(),
+            last_host_response_at: None,
             updated_at: Some(timestamp()),
             heartbeat_path: Some(dir.join("heartbeat.json").display().to_string()),
         };

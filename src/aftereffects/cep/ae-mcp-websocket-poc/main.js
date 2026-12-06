@@ -3,8 +3,9 @@
     if (process.platform !== "darwin") return;
     var fs = require("fs");
     var path = require("path");
+    var crypto = require("crypto");
     var root = path.join(require("os").homedir(), "Library", "Application Support", "ae-mcp-cep-poc");
-    var sessionId = "ae-cep-" + require("crypto").randomBytes(16).toString("hex");
+    var sessionId = "ae-cep-" + crypto.randomBytes(16).toString("hex");
     var cep = window.__adobe_cep__;
     var instance, socket, welcomed, active, pending;
     var seen = Object.create(null);
@@ -34,7 +35,8 @@
             !Number.isFinite(packet.startBeforeMs) || active || pending || seen[id]) return;
         seen[id] = true;
         active = id;
-        send("received", {requestId: id});
+        send("received", {requestId: id, attemptId: packet.attemptId,
+            instanceId: packet.instanceId, runtimeId: packet.runtimeId});
         cep.evalScript("$.global.__adobeMcpBridgeRuntime.read(" + literal(packet) + ")", function (text) {
             // An arbitrary evalScript error or missing callback cannot prove non-execution.
             try {
@@ -42,6 +44,7 @@
                 if (result._requestId !== id || result._commandExecuted !== packet.command ||
                     result.attemptId !== id || result.instanceId !== instance.instanceId ||
                     result.runtimeId !== instance.runtimeId || result.cepSessionId !== sessionId ||
+                    result.startBeforeMs !== packet.startBeforeMs ||
                     (result.status !== "success" && result.status !== "error")) return;
                 if (Buffer.byteLength(JSON.stringify(result), "utf8") > maxResultBytes) {
                     delete result.compositions;
@@ -59,7 +62,7 @@
         var config;
         try {
             config = JSON.parse(fs.readFileSync(path.join(root, "connection.json"), "utf8"));
-            if (config.hostId !== "aftereffects" || config.transport !== "websocket" ||
+            if (config.hostId !== "aftereffects" || config.transport !== "websocket" || config.auth !== "hmac-sha256-v1" ||
                 config.protocolVersion !== 1 || !/^[a-f0-9]{64}$/i.test(config.token) ||
                 !/^ws:\/\/localhost:[0-9]{1,5}\/ae-cep$/.test(config.url)) return;
             if (!bootstrapped) {
@@ -72,6 +75,13 @@
             }
             if (!instance) return;
 
+            var clientNonce = crypto.randomBytes(32).toString("hex");
+            var brokerVerified = false;
+            function proof(role, serverNonce) {
+                var transcript = ["ae-cep/1", role, clientNonce, sessionId,
+                    instance.instanceId, instance.runtimeId, serverNonce].join("|");
+                return crypto.createHmac("sha256", config.token).update(transcript).digest();
+            }
             var connection = new window.WebSocket(config.url);
             socket = connection;
             welcomed = false;
@@ -79,26 +89,39 @@
             connection.onopen = function () {
                 if (socket !== connection) return;
                 connection.send(JSON.stringify({
-                    type: "hello", protocolVersion: 1, token: config.token,
+                    type: "hello", protocolVersion: 1, clientNonce: clientNonce,
                     sessionId: sessionId, instance: instance
                 }));
             };
             connection.onmessage = function (event) {
-                if (socket !== connection) return;
+                if (socket !== connection || connection.readyState !== 1) return;
                 lastSeen = Date.now();
                 try {
                     var packet = JSON.parse(event.data);
-                    if (packet.type === "welcome" && packet.protocolVersion === 1 && !welcomed) {
+                    if (!welcomed && !brokerVerified && packet.type === "challenge" &&
+                        packet.protocolVersion === 1 && packet.clientNonce === clientNonce &&
+                        /^[a-f0-9]{64}$/.test(packet.serverNonce || "") &&
+                        /^[a-f0-9]{64}$/.test(packet.proof || "") &&
+                        crypto.timingSafeEqual(Buffer.from(packet.proof, "hex"), proof("broker", packet.serverNonce))) {
+                        brokerVerified = true;
+                        connection.send(JSON.stringify({
+                            type: "authenticate", protocolVersion: 1, clientNonce: clientNonce,
+                            serverNonce: packet.serverNonce, proof: proof("cep", packet.serverNonce).toString("hex")
+                        }));
+                    } else if (!welcomed && brokerVerified && packet.type === "welcome" &&
+                        packet.protocolVersion === 1 && Number.isSafeInteger(packet.maxResultBytes) && packet.maxResultBytes > 0) {
                         welcomed = true;
                         maxResultBytes = packet.maxResultBytes;
                         if (pending) send("result", pending);
+                    } else if (!welcomed || packet.type === "challenge" || packet.type === "welcome") {
+                        connection.close();
                     } else if (packet.type === "command") {
                         dispatch(packet);
                     } else if (packet.type === "resultAck" && packet.sessionId === sessionId &&
                         pending && packet.requestId === pending.requestId) {
                         pending = null;
                     }
-                } catch (_packetError) {}
+                } catch (_packetError) { connection.close(); }
             };
             connection.onclose = connection.onerror = function () {
                 if (socket !== connection) return;

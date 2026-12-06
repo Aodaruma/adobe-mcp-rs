@@ -847,6 +847,7 @@ mod tests {
             command_file: dir.join("ae_command.json").display().to_string(),
             result_file: dir.join("ae_mcp_result.json").display().to_string(),
             last_heartbeat_at: "2026-07-15T00:00:00Z".to_string(),
+            last_host_response_at: None,
             updated_at: None,
             heartbeat_path: Some(dir.join("heartbeat.json").display().to_string()),
         };

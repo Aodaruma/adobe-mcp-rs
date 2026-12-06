@@ -4719,19 +4719,21 @@ function installCepReadBridge() {
                 var prior = readRequestReceipt(request.requestId, request.command);
                 if (prior) {
                     return prior.phase === "finished" && prior.cepSessionId === aeMcpCepSession &&
-                        prior.runtimeId === bridgeRuntimeId && prior.attemptId === request.attemptId
+                        prior.runtimeId === bridgeRuntimeId && prior.attemptId === request.attemptId &&
+                        prior.startBeforeMs === request.startBeforeMs
                         ? prior.result : "";
                 }
                 var reason = preStartRefusal(request);
                 var receipt = {
                     requestId: request.requestId, command: request.command, phase: "claimed",
-                    attemptId: request.attemptId, cepSessionId: aeMcpCepSession, runtimeId: bridgeRuntimeId
+                    attemptId: request.attemptId, cepSessionId: aeMcpCepSession, runtimeId: bridgeRuntimeId,
+                    startBeforeMs: request.startBeforeMs
                 };
                 writeAtomicTextFile(getRequestReceiptFile(request.requestId), JSON.stringify(receipt), true);
                 if (!reason) reason = preStartRefusal(request);
                 var result;
                 if (reason) {
-                    result = {status: "error", notStarted: true, message: reason};
+                    result = {status: "error", notStarted: true, refusalReason: reason.code, message: reason.message};
                 } else {
                     try {
                         result = JSON.parse(listCompositions());
@@ -4746,6 +4748,7 @@ function installCepReadBridge() {
                 result.instanceId = bridgeInstanceId;
                 result.runtimeId = bridgeRuntimeId;
                 result.cepSessionId = aeMcpCepSession;
+                result.startBeforeMs = request.startBeforeMs;
                 receipt.phase = "finished";
                 receipt.result = JSON.stringify(result);
                 writeAtomicTextFile(getRequestReceiptFile(request.requestId, true), JSON.stringify(receipt), true);
@@ -4761,16 +4764,20 @@ function installCepReadBridge() {
 
     function preStartRefusal(request) {
         if (!bridgeRuntimeRunning || $.global.__adobeMcpBridgeRuntime !== runtime) {
-            return "AE CEP runtime is stopped";
+            return {code: "stopped", message: "AE CEP runtime is stopped"};
         }
-        if (new Date().getTime() >= request.startBeforeMs) return "AE start deadline expired";
+        if (new Date().getTime() >= request.startBeforeMs) {
+            return {code: "expired", message: "AE start deadline expired"};
+        }
         try {
             if (!app.project || !app.project.renderQueue ||
-                app.project.renderQueue.rendering !== false) return "AE render state is busy or unknown";
+                app.project.renderQueue.rendering !== false) {
+                return {code: "render-unavailable", message: "AE render state is busy or unknown"};
+            }
         } catch (_renderError) {
-            return "AE render state is unknown";
+            return {code: "render-unavailable", message: "AE render state is unknown"};
         }
-        return "";
+        return null;
     }
 
     $.global.__adobeMcpBridgeRuntime = runtime;

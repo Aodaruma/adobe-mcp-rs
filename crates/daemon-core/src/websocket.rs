@@ -2,12 +2,15 @@
 //! The existing scheduler owns execution, including while a session is offline.
 use super::*;
 use bridge_core::{write_atomic_text_file, HostInstance};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::time::Instant;
 use tungstenite::{Message, WebSocket};
 
 const PROTOCOL: u32 = 1;
+const AE_AUTH: &str = "hmac-sha256-v1";
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Peer {
@@ -51,23 +54,20 @@ impl Hub {
                 "connection.json must be an object with transport 'websocket' or 'file'"
             ));
         }
+        let ae_cep = cfg.host_id == "aftereffects";
         let token = match config["token"]
             .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|s| hex_32(s).is_some() && (!ae_cep || config["auth"] == AE_AUTH))
         {
             Some(value) => value.to_owned(),
-            None => {
-                let mut bytes = [0u8; 32];
-                getrandom::fill(&mut bytes)
-                    .map_err(|e| anyhow!("OS random generator failed: {e}"))?;
-                bytes.iter().map(|b| format!("{b:02x}")).collect()
-            }
+            None => random_nonce()?,
         };
         config["token"] = json!(token);
         // UXP rejects IP literals in the manifest's domain allowlist. The server
         // still binds only IPv4 loopback; the plugin uses the localhost origin.
-        let endpoint = if cfg.host_id == "aftereffects" {
+        let endpoint = if ae_cep {
             config["transport"] = json!("websocket");
+            config["auth"] = json!(AE_AUTH);
             "ae-cep"
         } else {
             "uxp"
@@ -166,7 +166,7 @@ impl Hub {
                     return Err(anyhow!("AE start deadline expired before dispatch"));
                 }
             }
-            let claimed = bridge.claim_network_request(request_id)?;
+            let claimed = bridge.claim_network_request(request_id, start_before_ms)?;
             if claimed.dispatched_at.is_none() {
                 return Ok(claimed.to_value());
             }
@@ -179,7 +179,7 @@ impl Hub {
             }
             peer.pending = Some((request_id.to_string(), done_tx));
             let mut packet = json!({"type":"command", "sessionId":session_id(instance), "requestId":request_id, "command":command, "args":args});
-            if let Some(deadline) = start_before_ms {
+            if let Some(deadline) = claimed.start_before_ms {
                 // This PoC never retries a command. Its sole attempt uses the request ID.
                 packet["attemptId"] = json!(request_id);
                 packet["instanceId"] = json!(instance.instance_id);
@@ -208,7 +208,7 @@ impl Hub {
     ) -> Result<(String, u64)> {
         if hello["type"] != "hello"
             || hello["protocolVersion"] != PROTOCOL
-            || hello["token"].as_str() != Some(&self.token)
+            || (!state.ae_cep_enabled() && hello["token"].as_str() != Some(&self.token))
         {
             return Err(anyhow!("Extension authentication/protocol rejected"));
         }
@@ -248,6 +248,7 @@ impl Hub {
         instance.result_file.clear();
         instance.heartbeat_path = None;
         instance.last_heartbeat_at = chrono::Utc::now().to_rfc3339();
+        instance.last_host_response_at = None;
         let id = instance.instance_id.clone();
         let mut hub = self.inner.lock().expect("WebSocket hub poisoned");
         // shortcut: One AE process per PoC broker lifetime; expand after multi-instance acceptance.
@@ -265,6 +266,12 @@ impl Hub {
             if ae_cep {
                 instance.status = peer.instance.status.clone();
                 instance.current_request_id = peer.instance.current_request_id.clone();
+                instance.last_host_response_at = peer.instance.last_host_response_at.clone();
+            }
+        } else if ae_cep {
+            if let Some(refused_at) = state.bridge.ae_cep_refusal_at(&instance)? {
+                instance.status = Some("host-blocked".into());
+                instance.last_host_response_at = Some(refused_at);
             }
         }
         hub.generation += 1;
@@ -284,6 +291,10 @@ impl Hub {
 
     fn receive(&self, state: &DaemonState, id: &str, connection: u64, packet: Value) -> Result<()> {
         let mut hub = self.inner.lock().expect("WebSocket hub poisoned");
+        let recovering_dispatch = packet["requestId"]
+            .as_str()
+            .is_some_and(|id| hub.recovery.contains(id));
+        let ae_cep = state.ae_cep_enabled();
         let peer = hub
             .peers
             .get_mut(id)
@@ -293,17 +304,30 @@ impl Hub {
         {
             return Err(anyhow!("stale UXP connection/session"));
         }
-        peer.instance.last_heartbeat_at = chrono::Utc::now().to_rfc3339();
+        if !ae_cep || packet["type"] == "heartbeat" {
+            peer.instance.last_heartbeat_at = chrono::Utc::now().to_rfc3339();
+        }
         match packet["type"].as_str() {
             Some("heartbeat") => {
-                if !state.ae_cep_enabled() {
+                if !ae_cep {
                     peer.instance.status = packet["status"].as_str().map(str::to_string);
                     peer.instance.current_request_id =
                         packet["currentRequestId"].as_str().map(str::to_string);
                 }
                 peer.sender.as_ref().unwrap().send(json!({"type":"pong"}))?;
             }
-            Some("received") => { /* dispatch was already durably recorded */ }
+            Some("received") => {
+                if ae_cep
+                    && (!peer.pending.as_ref().is_some_and(|(request_id, _)| {
+                        packet["requestId"] == *request_id && packet["attemptId"] == *request_id
+                    }) || packet["instanceId"] != id
+                        || packet["runtimeId"].as_str() != peer.instance.runtime_id.as_deref())
+                {
+                    return Err(anyhow!(
+                        "AE CEP receipt does not match the dispatched attempt"
+                    ));
+                }
+            }
             Some("result") => {
                 let request_id = packet["requestId"]
                     .as_str()
@@ -313,28 +337,29 @@ impl Hub {
                     request_id,
                     packet["result"].clone(),
                 )?;
-                // Enqueue ACK before waking the scheduler, preserving wire order.
-                peer.sender.as_ref().unwrap().send(json!({"type":"resultAck", "requestId":request_id, "sessionId":session_id(&peer.instance)}))?;
-                if peer
+                let matches_pending = peer
                     .pending
                     .as_ref()
-                    .is_some_and(|(id, _)| id == request_id)
-                {
-                    if state.ae_cep_enabled() {
-                        peer.instance.status = Some(
-                            if record
-                                .result
-                                .as_ref()
-                                .is_some_and(|v| v["notStarted"] == true)
-                            {
-                                "host-blocked"
-                            } else {
-                                "host-responded"
-                            }
-                            .into(),
-                        );
-                        peer.instance.current_request_id = None;
-                    }
+                    .is_some_and(|(id, _)| id == request_id);
+                if ae_cep && (matches_pending || recovering_dispatch) {
+                    let result = record
+                        .result
+                        .as_ref()
+                        .context("missing retained AE result")?;
+                    peer.instance.status = Some(
+                        if result["notStarted"] == true {
+                            "host-blocked"
+                        } else {
+                            "host-responded"
+                        }
+                        .into(),
+                    );
+                    peer.instance.last_host_response_at = Some(record.updated_at.clone());
+                    peer.instance.current_request_id = None;
+                }
+                // Enqueue ACK before waking the scheduler, preserving wire order.
+                peer.sender.as_ref().unwrap().send(json!({"type":"resultAck", "requestId":request_id, "sessionId":session_id(&peer.instance)}))?;
+                if matches_pending {
                     let (_, done) = peer.pending.take().unwrap();
                     let _ = done.send(record.to_value());
                 }
@@ -356,6 +381,89 @@ impl Hub {
             }
         }
     }
+}
+
+fn random_nonce() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("OS random generator failed: {e}"))?;
+    Ok(hex_encode(&bytes))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn ae_auth_mac(token: &str, hello: &Value, server_nonce: &str, role: &str) -> Result<Hmac<Sha256>> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts any key length");
+    // Each identity component is validated before use, so the separator is unambiguous.
+    mac.update(format!("ae-cep/1|{role}").as_bytes());
+    for field in [
+        &hello["clientNonce"],
+        &hello["sessionId"],
+        &hello["instance"]["instanceId"],
+        &hello["instance"]["runtimeId"],
+    ] {
+        let value = field
+            .as_str()
+            .filter(|s| valid_id(s))
+            .context("invalid AE CEP auth identity")?;
+        mac.update(b"|");
+        mac.update(value.as_bytes());
+    }
+    mac.update(b"|");
+    mac.update(server_nonce.as_bytes());
+    Ok(mac)
+}
+
+fn authenticate_ae(socket: &mut WebSocket<TcpStream>, token: &str, hello: &Value) -> Result<()> {
+    let client_nonce = hello["clientNonce"]
+        .as_str()
+        .filter(|s| hex_32(s).is_some())
+        .context("missing AE CEP client nonce")?;
+    if hello["type"] != "hello"
+        || hello["protocolVersion"] != PROTOCOL
+        || hello.get("token").is_some()
+        || hello["instance"]["hostId"] != "aftereffects"
+        || hello["instance"]["bridgeRuntime"] != "cep-extendscript"
+    {
+        return Err(anyhow!("invalid AE CEP authentication hello"));
+    }
+    let server_nonce = random_nonce()?;
+    let proof = ae_auth_mac(token, hello, &server_nonce, "broker")?
+        .finalize()
+        .into_bytes();
+    send(
+        socket,
+        json!({"type":"challenge", "protocolVersion":PROTOCOL, "clientNonce":client_nonce,
+        "serverNonce":server_nonce, "proof":hex_encode(&proof)}),
+    )?;
+    let response: Value = serde_json::from_str(socket.read()?.to_text()?)?;
+    if response["type"] != "authenticate"
+        || response["protocolVersion"] != PROTOCOL
+        || response["clientNonce"] != client_nonce
+        || response["serverNonce"] != server_nonce
+    {
+        return Err(anyhow!("invalid AE CEP authentication response"));
+    }
+    let proof = response["proof"]
+        .as_str()
+        .and_then(hex_32)
+        .context("invalid AE CEP client proof")?;
+    ae_auth_mac(token, hello, &server_nonce, "cep")?
+        .verify_slice(&proof)
+        .map_err(|_| anyhow!("AE CEP authentication rejected"))
 }
 
 fn session_id(instance: &HostInstance) -> Option<&str> {
@@ -403,6 +511,10 @@ pub(super) fn serve(stream: TcpStream, state: Arc<DaemonState>) -> Result<()> {
         Some(config),
     )?;
     let hello: Value = serde_json::from_str(socket.read()?.to_text()?)?;
+    if ae_cep {
+        // No peer, command sender, or result receiver exists before mutual authentication.
+        authenticate_ae(&mut socket, &hub.token, &hello)?;
+    }
     let (out_tx, out_rx) = mpsc::channel();
     let (id, connection) = hub.register(&state, hello, out_tx)?;
     let result = (|| -> Result<()> {
@@ -609,7 +721,7 @@ mod tests {
             .unwrap();
         state
             .bridge
-            .claim_network_request(&prepared.record.request_id)
+            .claim_network_request(&prepared.record.request_id, None)
             .unwrap();
         // Rebuild the hub from durable records, as after process loss.
         let recovered = make_state(state.cfg.clone()).unwrap();
@@ -633,14 +745,51 @@ mod tests {
         assert!(!hub.recovering());
     }
 
+    fn ae_hello() -> Value {
+        json!({
+            "type":"hello","protocolVersion":1,"clientNonce":random_nonce().unwrap(),"sessionId":"cep-session",
+            "instance":{"hostId":"aftereffects","instanceId":"ae-fixture","bridgeRuntime":"cep-extendscript",
+                "runtimeId":"ae-runtime","bridgeRoot":"","commandFile":"","resultFile":"","lastHeartbeatAt":""}
+        })
+    }
+
+    fn auth_answer(token: &str, hello: &Value, challenge: &Value, role: &str) -> Value {
+        let nonce = challenge["serverNonce"].as_str().unwrap();
+        let server_proof = hex_32(challenge["proof"].as_str().unwrap()).unwrap();
+        ae_auth_mac(token, hello, nonce, "broker")
+            .unwrap()
+            .verify_slice(&server_proof)
+            .unwrap();
+        let client_proof = ae_auth_mac(token, hello, nonce, role)
+            .unwrap()
+            .finalize()
+            .into_bytes();
+        json!({"type":"authenticate","protocolVersion":1,"clientNonce":hello["clientNonce"],
+            "serverNonce":nonce,"proof":hex_encode(&client_proof)})
+    }
+
+    fn connect_ae(state: &DaemonState, greeting: Value) -> WebSocket<TcpStream> {
+        let mut ws = connect(state, greeting.clone());
+        let challenge = packet(&mut ws);
+        assert_eq!(challenge["type"], "challenge");
+        send(
+            &mut ws,
+            auth_answer(
+                &state.websocket.as_ref().unwrap().token,
+                &greeting,
+                &challenge,
+                "cep",
+            ),
+        )
+        .unwrap();
+        ws
+    }
+
     #[test]
     fn ae_cep_admits_only_one_authenticated_read_only_peer_and_recovers_result_without_replay() {
         let (runtime, _dir) = runtime_for("aftereffects", AeTransport::CepWebsocket);
         let state = &runtime.state;
-        let mut greeting = hello(state, "ae-fixture", "cep-session");
-        greeting["instance"]["hostId"] = json!("aftereffects");
-        greeting["instance"]["bridgeRuntime"] = json!("cep-extendscript");
-        greeting["instance"]["runtimeId"] = json!("ae-runtime");
+        let greeting = ae_hello();
         for change in ["token", "host", "runtime"] {
             let mut wrong = greeting.clone();
             match change {
@@ -652,7 +801,7 @@ mod tests {
         }
         let call = |request| call_daemon(&state.cfg, request, 2000);
         assert_eq!(call(json!({"op":"listInstances"})).unwrap()["count"], 0);
-        let mut peer = connect(state, greeting.clone());
+        let mut peer = connect_ae(state, greeting.clone());
         assert_eq!(packet(&mut peer)["type"], "welcome");
         send(
             &mut peer,
@@ -664,12 +813,16 @@ mod tests {
             call(json!({"op":"listInstances"})).unwrap()["instances"][0]["status"],
             "cep-connected"
         );
+        assert!(
+            call(json!({"op":"listInstances"})).unwrap()["instances"][0]["lastHostResponseAt"]
+                .is_null()
+        );
         let mut other = greeting.clone();
         other["instance"]["instanceId"] = json!("another-ae");
-        assert!(connect(state, other).read().is_err());
+        assert!(connect_ae(state, other).read().is_err());
         let mut other_session = greeting.clone();
         other_session["sessionId"] = json!("other-session");
-        assert!(connect(state, other_session).read().is_err());
+        assert!(connect_ae(state, other_session).read().is_err());
         for command in ["executeJsx", "renderQueueStart"] {
             assert!(call(json!({"op":"runCommand","command":command}))
                 .unwrap_err()
@@ -700,31 +853,44 @@ mod tests {
         assert_eq!(offered["attemptId"], offered["requestId"]);
         assert!(offered["startBeforeMs"].is_i64());
         let id = offered["requestId"].as_str().unwrap();
-        assert!(state
-            .bridge
-            .get_request_record(id)
-            .unwrap()
-            .dispatched_at
-            .is_some());
+        let record = state.bridge.get_request_record(id).unwrap();
+        assert!(record.dispatched_at.is_some());
+        assert_eq!(record.start_before_ms, offered["startBeforeMs"].as_i64());
+        send(
+            &mut peer,
+            json!({"type":"received","sessionId":"cep-session","requestId":id,
+            "attemptId":id,"instanceId":"ae-fixture","runtimeId":"ae-runtime"}),
+        )
+        .unwrap();
+        send(
+            &mut peer,
+            json!({"type":"heartbeat","sessionId":"cep-session"}),
+        )
+        .unwrap();
+        assert_eq!(packet(&mut peer)["type"], "pong");
+        assert!(
+            call(json!({"op":"listInstances"})).unwrap()["instances"][0]["lastHostResponseAt"]
+                .is_null()
+        );
         peer.get_mut().shutdown(std::net::Shutdown::Both).unwrap();
         assert!(matches!(
             first.join().unwrap()["status"].as_str(),
             Some("unknown" | "timeout")
         ));
-        let mut resumed = connect(state, greeting.clone());
+        let mut resumed = connect_ae(state, ae_hello());
         assert_eq!(packet(&mut resumed)["type"], "welcome");
         let mut result = json!({
             "type":"result","sessionId":"cep-session","requestId":id,
             "result":{"status":"success","_requestId":id,"_commandExecuted":"listCompositions",
                 "attemptId":id,"instanceId":"ae-fixture","runtimeId":"wrong-runtime",
-                "cepSessionId":"cep-session","compositions":[]}
+                "cepSessionId":"cep-session","compositions":[],"startBeforeMs":offered["startBeforeMs"]}
         });
         send(&mut resumed, result.clone()).unwrap();
         assert!(
             resumed.read().is_err(),
             "a mismatched result must not be acknowledged"
         );
-        let mut resumed = connect(state, greeting);
+        let mut resumed = connect_ae(state, ae_hello());
         assert_eq!(packet(&mut resumed)["type"], "welcome");
         result["result"]["runtimeId"] = json!("ae-runtime");
         for _ in 0..2 {
@@ -739,11 +905,159 @@ mod tests {
             call(json!({"op":"getResult","requestId":id})).unwrap()["status"],
             "completed"
         );
+        let response_at = call(json!({"op":"listInstances"})).unwrap()["instances"][0]
+            ["lastHostResponseAt"]
+            .clone();
+        assert!(response_at.is_string());
+        send(
+            &mut resumed,
+            json!({"type":"heartbeat","sessionId":"cep-session"}),
+        )
+        .unwrap();
+        assert_eq!(packet(&mut resumed)["type"], "pong");
+        assert_eq!(
+            call(json!({"op":"listInstances"})).unwrap()["instances"][0]["lastHostResponseAt"],
+            response_at
+        );
         assert!(!state.cfg.bridge.command_file.exists());
         assert!(!state.cfg.bridge.result_file.exists());
         assert!(fs::read_dir(state.cfg.bridge.root_dir.join("instances"))
             .unwrap()
             .next()
             .is_none());
+    }
+
+    #[test]
+    fn ae_auth_rejects_omitted_wrong_reflected_and_old_proofs() {
+        let (runtime, _dir) = runtime_for("aftereffects", AeTransport::CepWebsocket);
+        let state = &runtime.state;
+        let token = &state.websocket.as_ref().unwrap().token;
+        let greeting = ae_hello();
+        let mut prior = None;
+        for test in [
+            "no-proof",
+            "wrong-proof",
+            "reflected-proof",
+            "replayed-proof",
+        ] {
+            // Reusing the client nonce must not make the broker challenge reusable.
+            let mut ws = connect(state, greeting.clone());
+            let challenge = packet(&mut ws);
+            let correct = auth_answer(token, &greeting, &challenge, "cep");
+            let response = match test {
+                "no-proof" => json!({"type":"result"}),
+                "wrong-proof" => {
+                    let mut wrong = correct.clone();
+                    wrong["proof"] = json!("0".repeat(64));
+                    wrong
+                }
+                "reflected-proof" => auth_answer(token, &greeting, &challenge, "broker"),
+                _ => prior.take().unwrap(),
+            };
+            prior = Some(correct);
+            send(&mut ws, response).unwrap();
+            assert!(ws.read().is_err(), "{test}");
+            assert!(state.instances().unwrap().instances.is_empty());
+        }
+        assert_eq!(
+            packet(&mut connect_ae(state, ae_hello()))["type"],
+            "welcome"
+        );
+    }
+
+    #[test]
+    fn ae_recovered_refusal_blocks_dispatch_with_no_live_pending_worker() {
+        let (original, _dir) = runtime_for("aftereffects", AeTransport::CepWebsocket);
+        let mut cfg = original.state.cfg.clone();
+        let mut peer = connect_ae(&original.state, ae_hello());
+        assert_eq!(packet(&mut peer)["type"], "welcome");
+        let instance = original.state.instances().unwrap().instances.remove(0);
+        let prepared = original
+            .state
+            .bridge
+            .prepare_request("listCompositions", 60, Some(instance))
+            .unwrap();
+        let id = prepared.record.request_id;
+        let start_before = chrono::Utc::now().timestamp_millis() + 5000;
+        original
+            .state
+            .bridge
+            .claim_network_request(&id, Some(start_before))
+            .unwrap();
+        peer.close(None).unwrap();
+        original.begin_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !original.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.daemon_addr = listener.local_addr().unwrap().to_string();
+        let restarted = start_embedded_with_listener(cfg.clone(), listener).unwrap();
+        let state = &restarted.state;
+        let call = |request| call_daemon(&cfg, request, 2000);
+        let mut refusal = json!({
+            "type":"result","sessionId":"cep-session","requestId":id,
+            "result":{"status":"error","notStarted":true,"refusalReason":"stopped","_requestId":id,
+                "_commandExecuted":"listCompositions","attemptId":id,"instanceId":"ae-fixture",
+                "runtimeId":"ae-runtime","cepSessionId":"cep-session","startBeforeMs":start_before}
+        });
+        let mut unauthenticated = connect(state, ae_hello());
+        assert_eq!(packet(&mut unauthenticated)["type"], "challenge");
+        send(&mut unauthenticated, refusal.clone()).unwrap();
+        assert!(
+            unauthenticated.read().is_err(),
+            "cannot recover before authenticating"
+        );
+        assert!(state.websocket.as_ref().unwrap().recovering());
+        let mut resumed = connect_ae(state, ae_hello());
+        assert_eq!(packet(&mut resumed)["type"], "welcome");
+        refusal["result"]["startBeforeMs"] = json!(start_before + 1);
+        send(&mut resumed, refusal.clone()).unwrap();
+        assert!(
+            resumed.read().is_err(),
+            "refusal for a different deadline is not evidence"
+        );
+        assert!(state.websocket.as_ref().unwrap().recovering());
+        let mut resumed = connect_ae(state, ae_hello());
+        assert_eq!(packet(&mut resumed)["type"], "welcome");
+        refusal["result"]["startBeforeMs"] = json!(start_before);
+        send(&mut resumed, refusal).unwrap();
+        assert_eq!(packet(&mut resumed)["type"], "resultAck");
+        let listed = call(json!({"op":"listInstances"})).unwrap();
+        assert_eq!(listed["instances"][0]["status"], "host-blocked");
+        assert!(listed["instances"][0]["lastHostResponseAt"].is_string());
+        assert!(!state.websocket.as_ref().unwrap().recovering());
+        assert!(
+            call(json!({"op":"runCommand","command":"listCompositions"}))
+                .unwrap_err()
+                .to_string()
+                .contains("resume explicitly")
+        );
+
+        // The confirmed refusal also fences the old runtime after a subsequent broker restart.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = AppConfig {
+            daemon_addr: listener.local_addr().unwrap().to_string(),
+            ..cfg
+        };
+        resumed.close(None).unwrap();
+        restarted.begin_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !restarted.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let again = start_embedded_with_listener(cfg.clone(), listener).unwrap();
+        let mut same_runtime = connect_ae(&again.state, ae_hello());
+        assert_eq!(packet(&mut same_runtime)["type"], "welcome");
+        assert!(call_daemon(
+            &cfg,
+            json!({"op":"runCommand","command":"listCompositions"}),
+            2000
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("resume explicitly"));
     }
 }
