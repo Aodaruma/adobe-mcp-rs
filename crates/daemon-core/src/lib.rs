@@ -3,7 +3,7 @@ use bridge_core::{
     instance_matches_version, is_websocket_instance, BridgeClient, BridgeRunOptions, BridgeTarget,
     HostInstance, InstanceDiscoveryReport,
 };
-use mcp_core::{host_spec_by_id, AppConfig, ScriptFileAudit};
+use mcp_core::{host_spec_by_id, AeTransport, AppConfig, ScriptFileAudit};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -124,10 +124,18 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    fn ae_cep_enabled(&self) -> bool {
+        self.cfg.host_id == "aftereffects" && self.cfg.ae_transport == AeTransport::CepWebsocket
+    }
+
     fn native_recovery_status(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            ae_recovery::status(&self.cfg, &self.bridge)
+            if self.ae_cep_enabled() {
+                None
+            } else {
+                ae_recovery::status(&self.cfg, &self.bridge)
+            }
         }
         #[cfg(not(windows))]
         {
@@ -136,6 +144,12 @@ impl DaemonState {
     }
 
     fn instances(&self) -> Result<InstanceDiscoveryReport> {
+        if self.ae_cep_enabled() {
+            return Ok(InstanceDiscoveryReport {
+                instances: self.websocket.as_ref().unwrap().instances(),
+                inactive_instances: Vec::new(),
+            });
+        }
         let mut report = self
             .bridge
             .discover_instances(Duration::from_millis(self.cfg.instance_heartbeat_stale_ms))?;
@@ -333,7 +347,8 @@ fn start_embedded_with_listener(cfg: AppConfig, listener: TcpListener) -> Result
 
 fn make_state(cfg: AppConfig) -> Result<Arc<DaemonState>> {
     let bridge = BridgeClient::new(cfg.clone())?;
-    let websocket = if matches!(cfg.host_id.as_str(), "photoshop" | "premiere") {
+    let ae_cep = cfg.host_id == "aftereffects" && cfg.ae_transport == AeTransport::CepWebsocket;
+    let websocket = if ae_cep || matches!(cfg.host_id.as_str(), "photoshop" | "premiere") {
         Some(websocket::Hub::new(&cfg, &bridge)?)
     } else {
         None
@@ -346,7 +361,9 @@ fn make_state(cfg: AppConfig) -> Result<Arc<DaemonState>> {
         lifecycle: Arc::new(Mutex::new(Lifecycle::default())),
     });
     #[cfg(all(windows, not(test)))]
-    ae_recovery::start(&state)?;
+    if !ae_cep {
+        ae_recovery::start(&state)?;
+    }
     Ok(state)
 }
 
@@ -495,12 +512,26 @@ fn handle_request(state: &Arc<DaemonState>, request: DaemonRequest) -> Result<Va
 fn handle_run_command(state: &Arc<DaemonState>, request: DaemonRequest) -> Result<Value> {
     let permit = JobPermit::acquire(&state.lifecycle)?;
     if state.websocket.as_ref().is_some_and(|hub| hub.recovering()) {
-        return Err(anyhow!("Runtime is recovering dispatched WebSocket requests. Reconnect the original UXP session before accepting new commands."));
+        let extension = if state.ae_cep_enabled() {
+            "AE CEP"
+        } else {
+            "UXP"
+        };
+        return Err(anyhow!("Runtime is recovering dispatched WebSocket requests. Reconnect the original {extension} session before accepting new commands."));
     }
     let command = request
         .command
         .clone()
         .ok_or_else(|| anyhow!("command is required"))?;
+    if state.ae_cep_enabled()
+        && (command != "listCompositions"
+            || !(request.args.is_null()
+                || request.args.as_object().is_some_and(|args| args.is_empty())))
+    {
+        return Err(anyhow!(
+            "AE CEP WebSocket only supports listCompositions without arguments"
+        ));
+    }
     let timeout_ms = request.timeout_ms.unwrap_or(state.cfg.result_timeout_ms);
     let poll_interval_ms = request
         .poll_interval_ms
@@ -518,6 +549,11 @@ fn handle_run_command(state: &Arc<DaemonState>, request: DaemonRequest) -> Resul
             state.cfg.script_contract.max_timeout_ms
         ));
     }
+    let start_before_ms = state.ae_cep_enabled().then(|| {
+        chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX))
+    });
     if poll_interval_ms == 0 {
         return Err(anyhow!("pollIntervalMs must be greater than 0"));
     }
@@ -597,13 +633,14 @@ fn handle_run_command(state: &Arc<DaemonState>, request: DaemonRequest) -> Resul
             return task_state
                 .websocket
                 .as_ref()
-                .unwrap()
+                .ok_or_else(|| "WebSocket is not configured for this host".to_owned())?
                 .execute(
                     &bridge,
                     &instance,
                     &task_request_id,
                     &task_command,
                     request.args,
+                    start_before_ms,
                 )
                 .map_err(|error| {
                     let message = error.to_string();
@@ -801,7 +838,9 @@ mod tests {
             current_request_id: None,
             bridge_runtime: "test".to_string(),
             lifecycle_mode: None,
+            transport: None,
             runtime_id: None,
+            cep_session_id: None,
             runtime_started_at: None,
             capabilities: vec!["ping".to_string()],
             bridge_root: cfg.bridge.root_dir.display().to_string(),

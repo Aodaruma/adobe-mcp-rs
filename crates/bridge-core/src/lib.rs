@@ -78,7 +78,11 @@ pub struct HostInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cep_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -95,6 +99,7 @@ pub struct HostInstance {
 
 pub fn is_websocket_instance(instance: &HostInstance) -> bool {
     instance.lifecycle_mode.as_deref() == Some("websocket")
+        || instance.transport.as_deref() == Some("websocket")
 }
 
 /// Rust API compatibility alias. New code should use [`HostInstance`].
@@ -938,7 +943,12 @@ impl BridgeClient {
             if is_terminal_request_status(&record.status) { return false; }
             if record.status != "cancelRequested" { record.status = "unknown".into(); }
             record.updated_at = chrono_like_timestamp();
-            record.message = Some("WebSocket disconnected; execution may still be running. Waiting for the same UXP session to return its result. Do not resubmit.".into());
+            let extension = if record.host_instance.as_ref().is_some_and(|instance| instance.cep_session_id.is_some()) {
+                "AE CEP"
+            } else {
+                "UXP"
+            };
+            record.message = Some(format!("WebSocket disconnected; execution may still be running. Waiting for the same {extension} session to return its result. Do not resubmit."));
             true
         })
     }
@@ -960,6 +970,7 @@ impl BridgeClient {
             || target.host_id != instance.host_id
             || target.instance_id != instance.instance_id
             || target.runtime_id != instance.runtime_id
+            || target.cep_session_id != instance.cep_session_id
             || record.dispatched_at.is_none()
             || result["_requestId"] != request_id
             || result["_commandExecuted"] != record.command
@@ -971,6 +982,20 @@ impl BridgeClient {
             return Err(anyhow!(
                 "WebSocket result does not match its dispatched request/session"
             ));
+        }
+        if target.cep_session_id.is_some() {
+            if result["attemptId"] != request_id
+                || result["instanceId"] != target.instance_id
+                || result["runtimeId"].as_str() != target.runtime_id.as_deref()
+                || result["cepSessionId"].as_str() != target.cep_session_id.as_deref()
+            {
+                return Err(anyhow!(
+                    "AE CEP result does not match the dispatched attempt"
+                ));
+            }
+            if record.result.as_ref().is_some_and(|saved| *saved != result) {
+                return Err(anyhow!("AE CEP result conflicts with the retained result"));
+            }
         }
         let raw = serde_json::to_string(&result)?;
         if raw.len() as u64 > self.cfg.script_contract.max_result_bytes {
@@ -1967,7 +1992,9 @@ mod tests {
             current_request_id: None,
             bridge_runtime: "extendscript-startup".to_string(),
             lifecycle_mode: Some("startup-headless".to_string()),
+            transport: None,
             runtime_id: Some("runtime-test".to_string()),
+            cep_session_id: None,
             runtime_started_at: Some("2026-07-15T00:00:00Z".to_string()),
             capabilities: vec!["run-jsx".to_string()],
             bridge_root: cfg.bridge.root_dir.display().to_string(),

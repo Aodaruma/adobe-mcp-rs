@@ -78,6 +78,7 @@ impl ProtocolFixture {
             // ordinary scenarios tolerant of that scheduler delay; tests that
             // exercise stale-heartbeat behavior opt into a shorter window.
             instance_heartbeat_stale_ms: 10_000,
+            ae_transport: Default::default(),
             ae_native_recovery_enabled: false,
             daemon_addr: "127.0.0.1:0".to_string(),
             log_level: "error".to_string(),
@@ -206,7 +207,9 @@ impl MockHost {
             current_request_id: None,
             bridge_runtime: host.bridge_runtime.to_string(),
             lifecycle_mode: None,
+            transport: None,
             runtime_id: None,
+            cep_session_id: None,
             runtime_started_at: None,
             capabilities: vec!["ping".to_string(), "contract-test".to_string()],
             bridge_root: config.bridge.root_dir.display().to_string(),

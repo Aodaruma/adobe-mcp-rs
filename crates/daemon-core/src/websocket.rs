@@ -1,4 +1,4 @@
-//! UXP initiates an authenticated loopback connection on the broker's TCP port.
+//! Adobe extensions initiate an authenticated loopback connection on the broker's TCP port.
 //! The existing scheduler owns execution, including while a session is offline.
 use super::*;
 use bridge_core::{write_atomic_text_file, HostInstance};
@@ -34,9 +34,9 @@ impl Hub {
         let address: std::net::SocketAddr = cfg
             .daemon_addr
             .parse()
-            .context("UXP WebSocket daemon_addr must be a numeric loopback address")?;
+            .context("WebSocket daemon_addr must be a numeric loopback address")?;
         if address.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-            return Err(anyhow!("UXP WebSocket requires a 127.0.0.1 listener"));
+            return Err(anyhow!("WebSocket requires a 127.0.0.1 listener"));
         }
         let path = cfg.bridge.root_dir.join("connection.json");
         let mut config: Value = if path.exists() {
@@ -66,7 +66,13 @@ impl Hub {
         config["token"] = json!(token);
         // UXP rejects IP literals in the manifest's domain allowlist. The server
         // still binds only IPv4 loopback; the plugin uses the localhost origin.
-        config["url"] = json!(format!("ws://localhost:{}/uxp", address.port()));
+        let endpoint = if cfg.host_id == "aftereffects" {
+            config["transport"] = json!("websocket");
+            "ae-cep"
+        } else {
+            "uxp"
+        };
+        config["url"] = json!(format!("ws://localhost:{}/{endpoint}", address.port()));
         config["protocolVersion"] = json!(PROTOCOL);
         config["hostId"] = json!(cfg.host_id);
         // A bootstrap setting, not a command/result mailbox. Never log the token.
@@ -132,6 +138,7 @@ impl Hub {
         request_id: &str,
         command: &str,
         args: Value,
+        start_before_ms: Option<i64>,
     ) -> Result<Value> {
         let (done_tx, done_rx) = mpsc::channel();
         {
@@ -139,21 +146,48 @@ impl Hub {
             let peer = hub
                 .peers
                 .get_mut(&instance.instance_id)
-                .ok_or_else(|| anyhow!("UXP instance disconnected before dispatch"))?;
+                .ok_or_else(|| anyhow!("Extension instance disconnected before dispatch"))?;
             if peer.instance.runtime_id != instance.runtime_id
+                || peer.instance.cep_session_id != instance.cep_session_id
                 || peer.pending.is_some()
                 || peer.sender.is_none()
             {
                 return Err(anyhow!(
-                    "UXP session unavailable before dispatch; command was not sent"
+                    "Extension session unavailable before dispatch; command was not sent"
                 ));
+            }
+            if let Some(deadline) = start_before_ms {
+                if peer.instance.status.as_deref() == Some("host-blocked") {
+                    return Err(anyhow!(
+                        "AE refused to start; resume explicitly before sending new work"
+                    ));
+                }
+                if chrono::Utc::now().timestamp_millis() >= deadline {
+                    return Err(anyhow!("AE start deadline expired before dispatch"));
+                }
             }
             let claimed = bridge.claim_network_request(request_id)?;
             if claimed.dispatched_at.is_none() {
                 return Ok(claimed.to_value());
             }
+            if start_before_ms
+                .is_some_and(|deadline| chrono::Utc::now().timestamp_millis() >= deadline)
+            {
+                return Err(anyhow!(
+                    "AE start deadline expired before sending the request"
+                ));
+            }
             peer.pending = Some((request_id.to_string(), done_tx));
-            let packet = json!({"type":"command", "sessionId":instance.runtime_id, "requestId":request_id, "command":command, "args":args});
+            let mut packet = json!({"type":"command", "sessionId":session_id(instance), "requestId":request_id, "command":command, "args":args});
+            if let Some(deadline) = start_before_ms {
+                // This PoC never retries a command. Its sole attempt uses the request ID.
+                packet["attemptId"] = json!(request_id);
+                packet["instanceId"] = json!(instance.instance_id);
+                packet["runtimeId"] = json!(instance.runtime_id);
+                packet["startBeforeMs"] = json!(deadline);
+                peer.instance.status = Some("awaiting-ae".into());
+                peer.instance.current_request_id = Some(request_id.into());
+            }
             // From this point a delivery error is uncertain, never a failed job
             // that would release FIFO/global exclusion or trigger file fallback.
             if peer.sender.as_ref().unwrap().send(packet).is_err() {
@@ -176,7 +210,7 @@ impl Hub {
             || hello["protocolVersion"] != PROTOCOL
             || hello["token"].as_str() != Some(&self.token)
         {
-            return Err(anyhow!("UXP authentication/protocol rejected"));
+            return Err(anyhow!("Extension authentication/protocol rejected"));
         }
         let mut instance: HostInstance =
             serde_json::from_value(hello["instance"].clone()).context("invalid UXP hello")?;
@@ -184,14 +218,31 @@ impl Hub {
             .as_str()
             .filter(|s| valid_id(s))
             .ok_or_else(|| anyhow!("invalid UXP sessionId"))?;
-        if instance.host_id != state.cfg.host_id
-            || !valid_id(&instance.instance_id)
-            || instance.bridge_runtime != "uxp"
-        {
-            return Err(anyhow!("invalid UXP host/instance identity"));
+        if instance.host_id != state.cfg.host_id || !valid_id(&instance.instance_id) {
+            return Err(anyhow!("invalid extension host/instance identity"));
         }
-        instance.lifecycle_mode = Some("websocket".into());
-        instance.runtime_id = Some(session.into());
+        let ae_cep = state.ae_cep_enabled();
+        if ae_cep {
+            if instance.bridge_runtime != "cep-extendscript"
+                || !instance.runtime_id.as_deref().is_some_and(valid_id)
+            {
+                return Err(anyhow!("invalid AE CEP runtime identity"));
+            }
+            instance.transport = Some("websocket".into());
+            instance.lifecycle_mode = Some("cep-headless".into());
+            instance.cep_session_id = Some(session.into());
+            instance.capabilities = vec!["listCompositions".into()];
+            instance.status = Some("cep-connected".into());
+            instance.current_request_id = None;
+        } else {
+            if instance.bridge_runtime != "uxp" {
+                return Err(anyhow!("invalid UXP runtime identity"));
+            }
+            instance.lifecycle_mode = Some("websocket".into());
+            instance.runtime_id = Some(session.into());
+            instance.transport = None;
+            instance.cep_session_id = None;
+        }
         instance.bridge_root = state.cfg.bridge.root_dir.display().to_string();
         instance.command_file.clear();
         instance.result_file.clear();
@@ -199,13 +250,21 @@ impl Hub {
         instance.last_heartbeat_at = chrono::Utc::now().to_rfc3339();
         let id = instance.instance_id.clone();
         let mut hub = self.inner.lock().expect("WebSocket hub poisoned");
+        // shortcut: One AE process per PoC broker lifetime; expand after multi-instance acceptance.
+        if ae_cep && !hub.peers.is_empty() && !hub.peers.contains_key(&id) {
+            return Err(anyhow!("AE CEP PoC already owns another instance"));
+        }
         if let Some(peer) = hub.peers.get(&id) {
-            if peer.instance.runtime_id != instance.runtime_id
-                && (peer.sender.is_some() || peer.pending.is_some())
-            {
+            let same_owner = peer.instance.runtime_id == instance.runtime_id
+                && peer.instance.cep_session_id == instance.cep_session_id;
+            if !same_owner && (ae_cep || peer.sender.is_some() || peer.pending.is_some()) {
                 return Err(anyhow!(
-                    "UXP instance is owned by another live or unresolved session"
+                    "Instance is owned by another live or unresolved session"
                 ));
+            }
+            if ae_cep {
+                instance.status = peer.instance.status.clone();
+                instance.current_request_id = peer.instance.current_request_id.clone();
             }
         }
         hub.generation += 1;
@@ -230,16 +289,18 @@ impl Hub {
             .get_mut(id)
             .ok_or_else(|| anyhow!("unknown UXP instance"))?;
         if peer.connection != connection
-            || packet["sessionId"].as_str() != peer.instance.runtime_id.as_deref()
+            || packet["sessionId"].as_str() != session_id(&peer.instance)
         {
             return Err(anyhow!("stale UXP connection/session"));
         }
         peer.instance.last_heartbeat_at = chrono::Utc::now().to_rfc3339();
         match packet["type"].as_str() {
             Some("heartbeat") => {
-                peer.instance.status = packet["status"].as_str().map(str::to_string);
-                peer.instance.current_request_id =
-                    packet["currentRequestId"].as_str().map(str::to_string);
+                if !state.ae_cep_enabled() {
+                    peer.instance.status = packet["status"].as_str().map(str::to_string);
+                    peer.instance.current_request_id =
+                        packet["currentRequestId"].as_str().map(str::to_string);
+                }
                 peer.sender.as_ref().unwrap().send(json!({"type":"pong"}))?;
             }
             Some("received") => { /* dispatch was already durably recorded */ }
@@ -253,12 +314,27 @@ impl Hub {
                     packet["result"].clone(),
                 )?;
                 // Enqueue ACK before waking the scheduler, preserving wire order.
-                peer.sender.as_ref().unwrap().send(json!({"type":"resultAck", "requestId":request_id, "sessionId":peer.instance.runtime_id}))?;
+                peer.sender.as_ref().unwrap().send(json!({"type":"resultAck", "requestId":request_id, "sessionId":session_id(&peer.instance)}))?;
                 if peer
                     .pending
                     .as_ref()
                     .is_some_and(|(id, _)| id == request_id)
                 {
+                    if state.ae_cep_enabled() {
+                        peer.instance.status = Some(
+                            if record
+                                .result
+                                .as_ref()
+                                .is_some_and(|v| v["notStarted"] == true)
+                            {
+                                "host-blocked"
+                            } else {
+                                "host-responded"
+                            }
+                            .into(),
+                        );
+                        peer.instance.current_request_id = None;
+                    }
                     let (_, done) = peer.pending.take().unwrap();
                     let _ = done.send(record.to_value());
                 }
@@ -280,6 +356,13 @@ impl Hub {
             }
         }
     }
+}
+
+fn session_id(instance: &HostInstance) -> Option<&str> {
+    instance
+        .cep_session_id
+        .as_deref()
+        .or(instance.runtime_id.as_deref())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -306,7 +389,19 @@ pub(super) fn serve(stream: TcpStream, state: Arc<DaemonState>) -> Result<()> {
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(16 * 1024 * 1024))
         .max_frame_size(Some(16 * 1024 * 1024));
-    let mut socket = tungstenite::accept_with_config(stream, Some(config))?;
+    let ae_cep = state.ae_cep_enabled();
+    let mut socket = tungstenite::accept_hdr_with_config(
+        stream,
+        move |request: &tungstenite::handshake::server::Request, response| {
+            if ae_cep && request.uri().path() != "/ae-cep" {
+                let mut error = tungstenite::handshake::server::ErrorResponse::new(None);
+                *error.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
+                return Err(error);
+            }
+            Ok(response)
+        },
+        Some(config),
+    )?;
     let hello: Value = serde_json::from_str(socket.read()?.to_text()?)?;
     let (out_tx, out_rx) = mpsc::channel();
     let (id, connection) = hub.register(&state, hello, out_tx)?;
@@ -370,11 +465,16 @@ mod tests {
     use mcp_core::BridgePaths;
 
     fn runtime() -> (ManagedDaemon, tempfile::TempDir) {
+        runtime_for("photoshop", AeTransport::File)
+    }
+
+    fn runtime_for(host_id: &str, ae_transport: AeTransport) -> (ManagedDaemon, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let root = dir.path().to_path_buf();
         let cfg = AppConfig {
-            host_id: "photoshop".into(),
+            host_id: host_id.into(),
+            ae_transport,
             daemon_addr: listener.local_addr().unwrap().to_string(),
             bridge: BridgePaths {
                 root_dir: root.clone(),
@@ -397,8 +497,13 @@ mod tests {
     fn connect(state: &DaemonState, hello: Value) -> WebSocket<TcpStream> {
         let tcp = TcpStream::connect(&state.cfg.daemon_addr).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let endpoint = if state.ae_cep_enabled() {
+            "ae-cep"
+        } else {
+            "uxp"
+        };
         let (mut ws, _) =
-            tungstenite::client(format!("ws://{}/uxp", state.cfg.daemon_addr), tcp).unwrap();
+            tungstenite::client(format!("ws://{}/{endpoint}", state.cfg.daemon_addr), tcp).unwrap();
         send(&mut ws, hello).unwrap();
         ws
     }
@@ -526,5 +631,119 @@ mod tests {
         hub.receive(&recovered, &id, connection, json!({"type":"result", "sessionId":"session-a", "requestId":prepared.record.request_id, "result":result})).unwrap();
         assert_eq!(rx.recv().unwrap()["type"], "resultAck");
         assert!(!hub.recovering());
+    }
+
+    #[test]
+    fn ae_cep_admits_only_one_authenticated_read_only_peer_and_recovers_result_without_replay() {
+        let (runtime, _dir) = runtime_for("aftereffects", AeTransport::CepWebsocket);
+        let state = &runtime.state;
+        let mut greeting = hello(state, "ae-fixture", "cep-session");
+        greeting["instance"]["hostId"] = json!("aftereffects");
+        greeting["instance"]["bridgeRuntime"] = json!("cep-extendscript");
+        greeting["instance"]["runtimeId"] = json!("ae-runtime");
+        for change in ["token", "host", "runtime"] {
+            let mut wrong = greeting.clone();
+            match change {
+                "token" => wrong["token"] = json!("wrong"),
+                "host" => wrong["instance"]["hostId"] = json!("photoshop"),
+                _ => wrong["instance"]["bridgeRuntime"] = json!("uxp"),
+            }
+            assert!(connect(state, wrong).read().is_err(), "{change}");
+        }
+        let call = |request| call_daemon(&state.cfg, request, 2000);
+        assert_eq!(call(json!({"op":"listInstances"})).unwrap()["count"], 0);
+        let mut peer = connect(state, greeting.clone());
+        assert_eq!(packet(&mut peer)["type"], "welcome");
+        send(
+            &mut peer,
+            json!({"type":"heartbeat", "sessionId":"cep-session", "status":"idle"}),
+        )
+        .unwrap();
+        assert_eq!(packet(&mut peer)["type"], "pong");
+        assert_eq!(
+            call(json!({"op":"listInstances"})).unwrap()["instances"][0]["status"],
+            "cep-connected"
+        );
+        let mut other = greeting.clone();
+        other["instance"]["instanceId"] = json!("another-ae");
+        assert!(connect(state, other).read().is_err());
+        let mut other_session = greeting.clone();
+        other_session["sessionId"] = json!("other-session");
+        assert!(connect(state, other_session).read().is_err());
+        for command in ["executeJsx", "renderQueueStart"] {
+            assert!(call(json!({"op":"runCommand","command":command}))
+                .unwrap_err()
+                .to_string()
+                .contains("only supports listCompositions"));
+        }
+        assert!(call(
+            json!({"op":"runCommand","command":"listCompositions","args":{"code":"anything"}})
+        )
+        .is_err());
+        assert_eq!(call(json!({"op":"runCommand","command":"listCompositions","targetInstanceId":"another-ae"})).unwrap()["status"], "failed");
+
+        let cfg = state.cfg.clone();
+        let first = thread::spawn(move || {
+            call_daemon(
+                &cfg,
+                json!({
+                    "op":"runCommand","command":"listCompositions","timeoutMs":1000
+                }),
+                1000,
+            )
+            .unwrap()
+        });
+        let offered = packet(&mut peer);
+        assert_eq!(offered["command"], "listCompositions");
+        assert_eq!(offered["sessionId"], "cep-session");
+        assert_eq!(offered["runtimeId"], "ae-runtime");
+        assert_eq!(offered["attemptId"], offered["requestId"]);
+        assert!(offered["startBeforeMs"].is_i64());
+        let id = offered["requestId"].as_str().unwrap();
+        assert!(state
+            .bridge
+            .get_request_record(id)
+            .unwrap()
+            .dispatched_at
+            .is_some());
+        peer.get_mut().shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(matches!(
+            first.join().unwrap()["status"].as_str(),
+            Some("unknown" | "timeout")
+        ));
+        let mut resumed = connect(state, greeting.clone());
+        assert_eq!(packet(&mut resumed)["type"], "welcome");
+        let mut result = json!({
+            "type":"result","sessionId":"cep-session","requestId":id,
+            "result":{"status":"success","_requestId":id,"_commandExecuted":"listCompositions",
+                "attemptId":id,"instanceId":"ae-fixture","runtimeId":"wrong-runtime",
+                "cepSessionId":"cep-session","compositions":[]}
+        });
+        send(&mut resumed, result.clone()).unwrap();
+        assert!(
+            resumed.read().is_err(),
+            "a mismatched result must not be acknowledged"
+        );
+        let mut resumed = connect(state, greeting);
+        assert_eq!(packet(&mut resumed)["type"], "welcome");
+        result["result"]["runtimeId"] = json!("ae-runtime");
+        for _ in 0..2 {
+            send(&mut resumed, result.clone()).unwrap();
+            assert_eq!(
+                packet(&mut resumed)["type"],
+                "resultAck",
+                "only results may be replayed"
+            );
+        }
+        assert_eq!(
+            call(json!({"op":"getResult","requestId":id})).unwrap()["status"],
+            "completed"
+        );
+        assert!(!state.cfg.bridge.command_file.exists());
+        assert!(!state.cfg.bridge.result_file.exists());
+        assert!(fs::read_dir(state.cfg.bridge.root_dir.join("instances"))
+            .unwrap()
+            .next()
+            .is_none());
     }
 }

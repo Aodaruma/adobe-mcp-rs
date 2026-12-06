@@ -402,7 +402,7 @@ function fixture(options = {}) {
         }
         now = Math.max(now, end);
     }
-    evaluate(startupPath);
+    if (!options.skipStartup) evaluate(startupPath);
     const state = () => context.$.global.__adobeMcpBridgeRuntime.getState();
     const heartbeatPath = () => bridgeRoot + '/instances/' + state().instanceId + '/heartbeat.json';
     return {
@@ -413,6 +413,155 @@ function fixture(options = {}) {
         elapse: milliseconds => { now += milliseconds; },
     };
 }
+
+function cepFixture({brokerReady = true, timer = false} = {}) {
+    const f = fixture({skipStartup: !timer});
+    const extension = path.resolve(scripts, '../aftereffects/cep/ae-mcp-websocket-poc');
+    const root = '/mock/Library/Application Support/ae-mcp-cep-poc';
+    f.context.Folder.appPackage = new f.context.Folder('/mock/After Effects.app');
+    f.context.app.version = '26.5x89';
+    f.context.CompItem = function () {};
+    const comp = new f.context.CompItem();
+    Object.assign(comp, {id: 7, name: 'Fixture', duration: 3, frameRate: 24, width: 1920, height: 1080, numLayers: 0});
+    let reads = 0;
+    f.context.app.project.numItems = 1;
+    f.context.app.project.item = function () { reads++; return comp; };
+    const config = {hostId: 'aftereffects', transport: 'websocket', protocolVersion: 1,
+        url: 'ws://localhost:48655/ae-cep', token: 'a'.repeat(64)};
+    const sockets = [], delayed = [], evalCalls = [], timeouts = [], intervals = [];
+    let delayRead = false;
+    class Socket {
+        constructor(url) { assert.equal(url, config.url); this.sent = []; sockets.push(this); }
+        open() { this.readyState = 1; this.onopen(); }
+        send(data) { this.sent.push(JSON.parse(data)); }
+        give(packet) { this.onmessage({data: JSON.stringify(packet)}); }
+        close() { if (this.readyState !== 3) { this.readyState = 3; this.onclose(); } }
+        welcome() { this.open(); this.give({type: 'welcome', protocolVersion: 1, maxResultBytes: 1024 * 1024}); }
+    }
+    const sandbox = {
+        __dirname: extension, Date: f.context.Date, Buffer, console: {warn() {}},
+        process: {platform: 'darwin'},
+        setTimeout: fn => timeouts.push(fn),
+        setInterval: fn => intervals.push(fn),
+        require(name) {
+            if (name === 'os') return {homedir: () => '/mock'};
+            if (name === 'path') return path.posix;
+            if (name === 'crypto') return require(name);
+            assert.equal(name, 'fs');
+            return {readFileSync(file) {
+                if (file === root + '/connection.json') {
+                    if (!brokerReady) throw new Error('broker has not started');
+                    return JSON.stringify(config);
+                }
+                assert.equal(file, path.posix.join(extension, 'bootstrap.jsx'));
+                return fs.readFileSync(file, 'utf8');
+            }};
+        },
+        window: {WebSocket: Socket, __adobe_cep__: {evalScript(code, callback) {
+            evalCalls.push(code);
+            const run = () => callback(vm.runInContext(code, f.context));
+            if (delayRead && code.startsWith('$.global.__adobeMcpBridgeRuntime.read(')) delayed.push(run);
+            else run();
+        }}}
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(extension, 'main.js'), 'utf8'), sandbox);
+    timeouts.shift()();
+    return {f, sockets, delayed, evalCalls, root, reads: () => reads,
+        brokerReady: () => { brokerReady = true; },
+        delay: () => { delayRead = true; },
+        tick() { f.elapse(3000); intervals.forEach(fn => fn()); },
+        command(id) {
+            const hello = sockets.at(-1).sent[0];
+            return {type: 'command', command: 'listCompositions', args: {},
+                requestId: id, attemptId: id, sessionId: hello.sessionId,
+                instanceId: hello.instance.instanceId, runtimeId: hello.instance.runtimeId,
+                startBeforeMs: f.context.Date.now() + 5000};
+        }};
+}
+
+test('CEP direct mode waits for either startup order, is idle without host timers, and never takes over timer mode', () => {
+    for (const brokerReady of [true, false]) {
+        const cep = cepFixture({brokerReady});
+        if (!brokerReady) {
+            assert.equal(cep.evalCalls.length, 0);
+            cep.brokerReady();
+            cep.tick();
+        }
+        cep.sockets[0].welcome();
+        cep.tick();
+        assert.equal(cep.f.state().lifecycleMode, 'cep-headless');
+        assert.equal(cep.evalCalls.length, 1, 'bootstrap is the only idle host call');
+        assert.equal(cep.f.tasks.size, 0);
+        assert(![...cep.f.files.keys()].some(file => /heartbeat|ae_command|ae_mcp_result/.test(file)));
+    }
+    const timer = cepFixture({timer: true});
+    timer.tick();
+    assert.equal(timer.sockets.length, 0);
+    assert.equal(timer.f.tasks.size, 3);
+    assert.equal(timer.f.state().lifecycleMode, 'startup-headless');
+});
+
+test('CEP allows one correlated read and reconnects with only its retained result', () => {
+    const cep = cepFixture();
+    const peer = cep.sockets[0];
+    peer.welcome();
+    const command = cep.command('read-1');
+    for (const changed of [{command: 'executeJsx'}, {args: {code: 'malicious'}},
+        {instanceId: 'other-ae'}, {runtimeId: 'other-runtime'}, {sessionId: 'other-session'},
+        {attemptId: 'another-attempt'}]) {
+        peer.give({...command, ...changed});
+    }
+    assert.equal(cep.evalCalls.length, 1);
+    cep.delay();
+    peer.give(command);
+    peer.give(command);
+    assert.equal(cep.delayed.length, 1);
+    assert.equal(peer.sent.at(-1).type, 'received');
+    peer.close();
+    cep.delayed.shift()();
+    assert.equal(cep.reads(), 1);
+    cep.tick();
+    const resumed = cep.sockets[1];
+    resumed.welcome();
+    assert.equal(resumed.sent[0].sessionId, command.sessionId);
+    const {result, type} = resumed.sent.at(-1);
+    assert.equal(type, 'result');
+    assert.equal(result.status, 'success');
+    assert.equal(result.compositions[0].name, 'Fixture');
+    assert.equal(result.attemptId, command.attemptId);
+    const receipt = `${cep.root}/instances/${command.instanceId}/request-receipts/read-1`;
+    assert.equal(cep.f.read(receipt + '.json').phase, 'claimed');
+    assert.deepEqual(JSON.parse(cep.f.read(receipt + '.result.json').result), result);
+    resumed.give({type: 'resultAck', requestId: command.requestId, sessionId: command.sessionId});
+    resumed.give(command);
+    assert.equal(cep.evalCalls.length, 2);
+    assert(![...cep.f.files.keys()].some(file => /heartbeat|ae_command|ae_mcp_result/.test(file)));
+});
+
+test('AE rejects late and out-of-scope entries before reading, including after an explicit stop', () => {
+    const cep = cepFixture();
+    cep.sockets[0].welcome();
+    const bridge = cep.f.context.__adobeMcpBridgeRuntime;
+    assert.equal(bridge.read({...cep.command('bad'), command: 'renderQueueStart'}), '');
+    assert.equal(bridge.read({...cep.command('wrong'), sessionId: 'wrong-session'}), '');
+    cep.delay();
+    cep.sockets[0].give(cep.command('late'));
+    cep.f.elapse(5001);
+    cep.delayed.shift()();
+    assert.equal(cep.sockets[0].sent.at(-1).result.notStarted, true);
+    cep.f.context.app.project.renderQueue.rendering = true;
+    const busy = cep.command('render');
+    assert.match(JSON.parse(bridge.read(busy)).message, /render state/);
+    cep.f.context.app.project.renderQueue.rendering = false;
+    assert.equal(JSON.parse(bridge.read(busy)).notStarted, true, 'a recorded refusal cannot later run');
+    bridge.stop();
+    assert.match(JSON.parse(bridge.read(cep.command('stopped'))).message, /stopped/);
+    assert.equal(cep.f.state().running, false);
+    cep.f.evaluate(startupPath);
+    assert.equal(cep.f.state().running, false, 'Startup cannot replace or resume stopped CEP');
+    assert.equal(cep.reads(), 0);
+    assert.equal(cep.f.tasks.size, 0);
+});
 
 test('heartbeat storage failure does not restart a progressing scheduler', () => {
     const f = fixture();
