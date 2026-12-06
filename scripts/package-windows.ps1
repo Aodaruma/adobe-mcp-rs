@@ -237,6 +237,21 @@ try {
     $escapedPhotoshopUxpCss = (Join-Path $photoshopUxpRoot "css\styles.css").Replace("\", "\\")
     $escapedPhotoshopUxpJs = (Join-Path $photoshopUxpRoot "js\main.js").Replace("\", "\\")
     $escapedPhotoshopUxpWebSocket = (Join-Path $photoshopUxpRoot "js\websocket.js").Replace("\", "\\")
+    $photoshopUxpIconComponents = @()
+    $photoshopUxpIconRefs = @()
+    foreach ($iconName in @("placeholder@1x.png", "placeholder@2x.png", "panel-placeholder@1x.png", "panel-placeholder@2x.png")) {
+        $iconPath = Join-Path $photoshopUxpRoot "icons\$iconName"
+        if (!(Test-Path -LiteralPath $iconPath -PathType Leaf)) { continue }
+
+        $componentId = "PhotoshopUxpIcon_" + ($iconName -replace '\W', '_')
+        $escapedIconPath = $iconPath.Replace("\", "\\")
+        $photoshopUxpIconComponents += @"
+              <Component Id="$componentId" Guid="*">
+                <File Source="$escapedIconPath" KeyPath="yes" />
+              </Component>
+"@
+        $photoshopUxpIconRefs += "        <ComponentRef Id=`"$componentId`" />"
+    }
     $illustratorCepRoot = Join-Path $stageDir "illustrator-cep\mcp-bridge-illustrator"
     $escapedIllustratorManifest = (Join-Path $illustratorCepRoot "CSXS\manifest.xml").Replace("\", "\\")
     $escapedIllustratorIndex = (Join-Path $illustratorCepRoot "index.html").Replace("\", "\\")
@@ -356,6 +371,9 @@ try {
         </Directory>
         <Directory Id="PhotoshopUxpRoot" Name="photoshop-uxp">
           <Directory Id="PhotoshopUxpExtension" Name="mcp-bridge-photoshop">
+            <Directory Id="PhotoshopUxpIcons" Name="icons">
+$($photoshopUxpIconComponents -join "`n")
+            </Directory>
             <Directory Id="PhotoshopUxpCss" Name="css">
               <Component Id="PhotoshopUxpCssComponent" Guid="8F568B8E-DB60-4653-B6F3-FEE033F9F92E">
                 <File Id="PhotoshopUxpCssFile" Source="$escapedPhotoshopUxpCss" KeyPath="yes" />
@@ -486,6 +504,7 @@ try {
         <ComponentRef Id="PhotoshopUxpReadmeComponent" />
         <ComponentRef Id="PhotoshopUxpCssComponent" />
         <ComponentRef Id="PhotoshopUxpJsComponent" />
+$($photoshopUxpIconRefs -join "`n")
       </Feature>
       <Feature Id="IllustratorCepFeature" Title="Illustrator CEP bridge" Description="Installs the Illustrator CEP panel." Level="1">
         <ComponentRef Id="IllustratorBridgeManifestComponent" />
