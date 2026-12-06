@@ -124,7 +124,7 @@ jobs:
   macos-rc:
     needs: verify-tag-source
     if: ${{ needs.verify-tag-source.outputs.on_main == 'true' }}
-    runs-on: macos-14
+    runs-on: macos-15
     outputs:
       signing_mode: ${{ steps.signing.outputs.mode }}
     env:
