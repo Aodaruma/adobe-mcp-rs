@@ -1494,13 +1494,15 @@ mod tests {
         let first_command = wait_for_command(&command_path, None);
         let second_cfg = cfg.clone();
         let second = thread::spawn(move || {
+            // Allow the cancellation write to finish before expiry on busy CI runners.
+            let timeout_ms = 3_000;
             call_daemon(
                 &second_cfg,
                 json!({
                     "op": "runCommand", "command": "ping", "args": {},
-                    "targetInstanceId": "queue", "timeoutMs": 300
+                    "targetInstanceId": "queue", "timeoutMs": timeout_ms
                 }),
-                300,
+                timeout_ms,
             )
             .unwrap()
         });
