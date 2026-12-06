@@ -146,7 +146,7 @@
     test("docked and closed diagnostics panel resolves replacement runtime", function () {
         var controls = [], oldCalls = 0, newCalls = 0, resumed = false;
         function Panel() { this.layout = { layout: function () {}, resize: function () {} }; }
-        Panel.prototype.add = function () { var control = { preferredSize: {} }; controls.push(control); return control; };
+        Panel.prototype.add = function () { var control = { preferredSize: {}, minimumSize: {} }; controls.push(control); return control; };
         var panel = new Panel(), globals = {};
         function runtime(counter) { return { getState: function () { return { running: true, healthy: true }; }, ensureHealthy: function () { throw new Error('A status refresh must not mutate the runtime'); }, restart: counter }; }
         var old = runtime(function () { oldCalls++; }), next = runtime(function () { newCalls++; }); globals.__adobeMcpBridgeRuntime = old;
@@ -159,6 +159,39 @@
         assert(controls[4].enabled && !controls[4].value, "reattached panel exposes the paused state");
         controls[4].value = true; controls[4].onClick();
         assert(resumed && controls[4].value && oldCalls === 0, "reattached panel resumes the current runtime");
+    });
+    test("diagnostics reserve visible height and report restart deferral, errors, and rescheduling", function () {
+        var controls = [], observations = [], calls = 0;
+        var state = {running:true, healthy:false, runtimeId:'original', instanceId:'fixture', heartbeatAgeMs:20000, healthReason:'command-poll-stale'};
+        function Panel() { this.layout = { layout:function () {}, resize:function () {} }; }
+        Panel.prototype.add = function (type, bounds, text) {
+            var control = {preferredSize:{}, minimumSize:{}, text:text};
+            controls.push(control); return control;
+        };
+        var panel = new Panel(), nextState = state, fail = false;
+        var runtime = {
+            getState:function () { return state; },
+            restart:function () { calls++; if (fail) throw new Error('scheduleTask rejected'); state=nextState; return state; },
+            recordPanelAction:function (action, outcome) { observations.push({action:action,outcome:outcome}); }
+        };
+        new Function("thisObj", "Panel", "$", "runtime", "var AE_MCP_BRIDGE_VERSION='test';" + panelCode + "attachDiagnosticsPanel(runtime);")(panel, Panel, {global:{__adobeMcpBridgeRuntime:runtime}}, runtime);
+        assert(controls[0].minimumSize.height >= 200 && controls[0].preferredSize.height >= 200, "height is reserved before docking layout");
+        assert(controls[0].text.indexOf('Heartbeat age: 20000 ms') >= 0 && calls === 0, "initial observation does not restart");
+        state.callbackActive=true; controls[3].onClick();
+        assert(controls[0].text.indexOf('Deferred: callback/request active') >= 0, "busy refusal visible");
+        state.callbackActive=false; state.renderQueueActive=true; controls[3].onClick();
+        assert(controls[0].text.indexOf('Deferred: render queue active') >= 0, "render refusal visible");
+        state.renderQueueActive=false; state.recoveryProbeTaskId=9; controls[3].onClick();
+        assert(controls[0].text.indexOf('Deferred: scheduler resume grace') >= 0, "resume grace visible");
+        state.recoveryProbeTaskId=0; fail=true; controls[3].onClick();
+        assert(controls[0].text.indexOf('Failed: ') >= 0 && controls[0].text.indexOf('scheduleTask rejected') >= 0, "exception is not swallowed");
+        fail=false; nextState={running:true, runtimeId:'replacement', healthReason:'ok'}; controls[3].onClick();
+        assert(controls[0].text.indexOf('Rescheduled; refresh to verify progress') >= 0, "rescheduling is not reported as verified recovery");
+        controls[2].onClick();
+        assert(calls === 5 && observations[observations.length-1].action === 'refresh', "refresh records but never retries restart");
+        assert(observations[0].action === 'restart-requested' && observations[1].action === 'restart-returned', "request and result separately observed");
+        controls[3].onClick();
+        assert(controls[0].text.indexOf('Unchanged; refresh to inspect health') >= 0, "same runtime is not reported as a restart");
     });
     test("fallback panel close keeps process runtime alive", function () {
         var closing = section("panel.onClose = function () {", "panel.onResizing = panel.onResize");

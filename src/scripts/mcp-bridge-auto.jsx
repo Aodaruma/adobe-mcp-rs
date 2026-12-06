@@ -57,8 +57,13 @@ function attachDiagnosticsPanel(runtime) {
     attachedPanel.spacing = 8;
     attachedPanel.margins = 12;
 
-    var attachedStatus = attachedPanel.add("statictext", undefined, "", { multiline: true });
+    // Do not rely on auto-sizing an initially empty multiline label.
+    // Reserve the status area before the first layout, including when docked.
+    var attachedStatus = attachedPanel.add("statictext", undefined, "Bridge runtime: checking", { multiline: true });
     attachedStatus.preferredSize.width = 280;
+    attachedStatus.preferredSize.height = 220;
+    attachedStatus.minimumSize.height = 220;
+    var attachedRestartMessage = "Not requested";
     var attachedDiagnostics = attachedPanel.add(
         "checkbox",
         undefined,
@@ -85,14 +90,19 @@ function attachDiagnosticsPanel(runtime) {
                 : (runtimeState.callbackActive ? "BUSY" :
                     (runtimeState.healthy === false ? "STALE" : "RUNNING"));
             attachedStatus.text = "Bridge runtime: " + runtimeLabel +
-                "\nInstance: " + (runtimeState.instanceId || "") +
-                "\nRuntime: " + (runtimeState.runtimeId || "") +
-                "\nScheduler: " + (runtimeState.schedulerMode || "legacy-repeat") +
+                "\nHealth: " + (runtimeState.healthReason || "unknown") +
                 "\nHeartbeat age: " +
                 (runtimeState.heartbeatAgeMs === null || runtimeState.heartbeatAgeMs === undefined
                     ? "unknown"
                     : runtimeState.heartbeatAgeMs + " ms") +
-                "\nRecoveries: " + (runtimeState.schedulerRecoveryCount || 0);
+                "\nRender queue: " + (runtimeState.renderQueueActive ? "BUSY" : "idle") +
+                "\nRequest: " + (runtimeState.currentRequestId || "none") +
+                "\nLast restart: " + attachedRestartMessage +
+                "\nInstance: " + (runtimeState.instanceId || "") +
+                "\nRuntime: " + (runtimeState.runtimeId || "") +
+                "\nScheduler: " + (runtimeState.schedulerMode || "legacy-repeat") +
+                "\nRecoveries: " + (runtimeState.schedulerRecoveryCount || 0) +
+                "\nLast scheduler error: " + (runtimeState.lastSchedulerError || "none");
             if (runtime.getDiagnosticsConfig) {
                 attachedDiagnostics.value =
                     runtime.getDiagnosticsConfig().enabled === true;
@@ -104,12 +114,22 @@ function attachDiagnosticsPanel(runtime) {
             attachedAutoRun.enabled = !!runtime.getAutoRunEnabled && !!runtime.setAutoRunEnabled;
             attachedAutoRun.value = runtime.getAutoRunEnabled ? runtime.getAutoRunEnabled() : true;
         } catch (error) {
-            attachedStatus.text = "Bridge runtime unavailable: " + error.toString();
+            attachedStatus.text = "Bridge runtime unavailable: " + error.toString() +
+                "\nLast restart: " + attachedRestartMessage;
         }
         try { attachedPanel.layout.layout(true); } catch (_attachedLayoutErr) {}
     }
 
-    attachedRefresh.onClick = refreshAttachedStatus;
+    function recordAttachedAction(action, outcome) {
+        try {
+            if (runtime.recordPanelAction) runtime.recordPanelAction(action, outcome);
+        } catch (_attachedRecordErr) {}
+    }
+
+    attachedRefresh.onClick = function () {
+        refreshAttachedStatus();
+        recordAttachedAction("refresh", attachedRestartMessage);
+    };
     attachedAutoRun.onClick = function () {
         try {
             resolveAttachedRuntime();
@@ -129,8 +149,25 @@ function attachDiagnosticsPanel(runtime) {
     attachedRestart.onClick = function () {
         try {
             resolveAttachedRuntime();
-            runtime.restart({ reason: "diagnostics-panel-manual-restart" });
-        } catch (_attachedRestartErr) {}
+            var beforeRestart = runtime.getState();
+            recordAttachedAction("restart-requested", "Requested; outcome not yet known");
+            var afterRestart = runtime.restart({ reason: "diagnostics-panel-manual-restart" }) || runtime.getState();
+            if (afterRestart.callbackActive || afterRestart.currentRequestId) {
+                attachedRestartMessage = "Deferred: callback/request active";
+            } else if (afterRestart.renderQueueActive) {
+                attachedRestartMessage = "Deferred: render queue active";
+            } else if (afterRestart.recoveryProbeTaskId ||
+                afterRestart.recoveryResumeAfterMs > new Date().getTime()) {
+                attachedRestartMessage = "Deferred: scheduler resume grace";
+            } else if (afterRestart.runtimeId && afterRestart.runtimeId !== beforeRestart.runtimeId && afterRestart.running) {
+                attachedRestartMessage = "Rescheduled; refresh to verify progress";
+            } else {
+                attachedRestartMessage = "Unchanged; refresh to inspect health";
+            }
+        } catch (attachedRestartError) {
+            attachedRestartMessage = "Failed: " + (attachedRestartError.message || attachedRestartError.toString());
+        }
+        recordAttachedAction("restart-returned", attachedRestartMessage);
         refreshAttachedStatus();
     };
     attachedPanel.onActivate = refreshAttachedStatus;
@@ -4342,6 +4379,24 @@ function writeSchedulerDiagnosticEvent(eventName, reason, state) {
     }
 }
 
+function recordPanelAction(action, outcome) {
+    // Keep manual observations separate from the last scheduler incident.
+    // This also makes a clipped panel's restart result available to diagnostics.
+    if (bridgeRuntime && $.global.__adobeMcpBridgeRuntime !== bridgeRuntime) return;
+    try {
+        var diagnosticFile = new File(ensureBridgeFolder().fsName + "/ae_mcp_panel_diagnostic.json");
+        writeAtomicTextFile(diagnosticFile, JSON.stringify({
+            diagnosticVersion: 1,
+            observedAt: fxDateToIsoString(new Date()),
+            action: String(action),
+            outcome: String(outcome),
+            state: getBridgeRuntimeState()
+        }, null, 2));
+    } catch (diagnosticError) {
+        logToPanel("Failed to write panel diagnostic: " + diagnosticError.toString());
+    }
+}
+
 function stopBridgeRuntime(options) {
     options = options || {};
     if (bridgeRuntime && $.global.__adobeMcpBridgeRuntime !== bridgeRuntime) return getBridgeRuntimeState();
@@ -4639,6 +4694,7 @@ try {
         restart: restartBridgeRuntime,
         ensureHealthy: ensureBridgeRuntimeHealthy,
         getState: getBridgeRuntimeState,
+        recordPanelAction: recordPanelAction,
         getAutoRunEnabled: isAutoRunEnabled,
         setAutoRunEnabled: setAutoRunEnabled,
         writeHeartbeat: writeInstanceHeartbeat,

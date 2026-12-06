@@ -1,9 +1,10 @@
 //! Read-only Windows process/window gates and the native AE launcher.
 use super::*;
+use std::cell::Cell;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
@@ -71,7 +72,22 @@ fn sole_ae_process() -> Result<Option<AeProcess>> {
     Ok(sole_ae_process_with_handle()?.map(|(process, _handle)| process))
 }
 
-pub(crate) fn track_host_exit(instance: &HostInstance) -> Option<Box<dyn Fn() -> bool + Send>> {
+pub(crate) fn track_host_exit(instance: &HostInstance) -> Option<HostExitProbe> {
+    let last_scan = Cell::new(None::<Instant>);
+    select_host_exit_probe(instance, track_exact_host_exit(instance), move || {
+        // Mailbox polling can be frequent; skipped scans never confirm exit.
+        if last_scan
+            .get()
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(false);
+        }
+        last_scan.set(Some(Instant::now()));
+        Ok(ae_process_ids()?.is_empty())
+    })
+}
+
+fn track_exact_host_exit(instance: &HostInstance) -> Option<HostExitProbe> {
     if !supports_process_lifetime_tracking(instance) {
         return None;
     }
@@ -90,7 +106,7 @@ pub(crate) fn track_host_exit(instance: &HostInstance) -> Option<Box<dyn Fn() ->
     }))
 }
 
-fn sole_ae_process_with_handle() -> Result<Option<(AeProcess, OwnedHandle)>> {
+fn ae_process_ids() -> Result<Vec<u32>> {
     unsafe {
         let snapshot = Handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
         if snapshot.0 == INVALID_HANDLE_VALUE {
@@ -100,6 +116,11 @@ fn sole_ae_process_with_handle() -> Result<Option<(AeProcess, OwnedHandle)>> {
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut pids = Vec::new();
         let mut found = Process32FirstW(snapshot.0, &mut entry);
+        if found == 0 {
+            // Our own process must be present. Do not interpret an unreadable
+            // snapshot as proof that all AE processes exited.
+            return Err(std::io::Error::last_os_error().into());
+        }
         while found != 0 {
             let end = entry
                 .szExeFile
@@ -113,8 +134,15 @@ fn sole_ae_process_with_handle() -> Result<Option<(AeProcess, OwnedHandle)>> {
             found = Process32NextW(snapshot.0, &mut entry);
         }
         if GetLastError() != ERROR_NO_MORE_FILES {
-            return Ok(None);
+            return Err(std::io::Error::last_os_error().into());
         }
+        Ok(pids)
+    }
+}
+
+fn sole_ae_process_with_handle() -> Result<Option<(AeProcess, OwnedHandle)>> {
+    let pids = ae_process_ids()?;
+    unsafe {
         if pids.len() != 1 {
             return Ok(None);
         }

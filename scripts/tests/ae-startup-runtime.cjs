@@ -36,6 +36,35 @@ test('raw JSX has public arguments and host globals but no private runtime bindi
     assert.equal(f.state().healthy, true);
 });
 
+test('manual panel snapshots preserve runtime tasks and the scheduler incident', () => {
+    const f = fixture();
+    const original = f.state();
+    const tasks = [...f.tasks.entries()];
+    f.files.set(incidentPath, JSON.stringify({event:'original-incident'}));
+    const runtime = f.context.$.global.__adobeMcpBridgeRuntime;
+    runtime.recordPanelAction('restart-returned', 'Deferred: callback/request active');
+    const snapshot = f.read(bridgeRoot + '/ae_mcp_panel_diagnostic.json');
+    assert.equal(snapshot.action, 'restart-returned');
+    assert.equal(snapshot.outcome, 'Deferred: callback/request active');
+    assert.equal(snapshot.state.runtimeId, original.runtimeId);
+    assert.equal(Date.parse(snapshot.observedAt), new f.context.Date().getTime());
+    assert.deepEqual(f.read(incidentPath), {event:'original-incident'});
+    assert.deepEqual([...f.tasks.entries()], tasks);
+    const write = f.context.File.prototype.write;
+    f.context.File.prototype.write = function(text) {
+        if (this.name.includes('panel_diagnostic')) throw new Error('storage unavailable');
+        return write.call(this, text);
+    };
+    assert.doesNotThrow(() => runtime.recordPanelAction('refresh', 'Not requested'));
+    assert.equal(f.state().runtimeId, original.runtimeId);
+    f.advance(6000);
+    assert(f.state().commandTickSequence > 0);
+    f.context.File.prototype.write = write;
+    f.context.$.global.__adobeMcpBridgeRuntime = {};
+    runtime.recordPanelAction('refresh', 'superseded runtime');
+    assert.equal(f.read(bridgeRoot + '/ae_mcp_panel_diagnostic.json').outcome, snapshot.outcome);
+});
+
 test('large structured args remain compact through running and terminal mailbox updates', () => {
     for (const fail of [false, true]) {
         const f = fixture();
