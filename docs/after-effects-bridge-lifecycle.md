@@ -31,7 +31,7 @@ aeMcpBridgeSetDiagnosticsEnabled(true);
 
 `aeMcpBridgeGetState()` はrunning状態、instance ID、runtime generation ID、command/heartbeat task IDを返す。restartではinstance IDを維持し、runtime generation IDを更新する。
 
-`aeMcpBridgeGetState()` の `healthy` / `healthReason` / `heartbeatAgeMs` は、task IDが存在するだけでなく、実際にheartbeatが更新されているかを表す。`aeMcpBridgeEnsureHealthy()` はstale状態を検出した場合にruntime generationを再作成する。
+`aeMcpBridgeGetState()` の `healthy` / `healthReason` / `heartbeatAgeMs` は、task IDが存在するだけでなく、実際にheartbeatが更新されているかを表す。`aeMcpBridgeEnsureHealthy()` は、下記の保留条件に従い、停止済みのruntimeを開始するか、稼働中のschedulerに異常があれば復旧を試みる。
 
 起動直後の `running=true` は予約登録済みを意味し、定期処理の実行確認ではない。
 `schedulerReady` は現在のruntime世代でcommand / heartbeat / watchdogの3種類がそれぞれ実行された証拠を表す。
@@ -51,7 +51,7 @@ bootstrapは開始時点のsnapshotなので、通常のcold startでは `schedu
 - `~/Documents/ae-mcp-bridge/ae_mcp_debug_config.json`
 - ExtendScript API `aeMcpBridgeSetDiagnosticsEnabled(true | false)`
 
-MCP `get-bridge-diagnostics` は現在の設定、active / inactive instance、最新のscheduler incident、debug log末尾を返す。設定ファイルをMCPから変更した場合、稼働中runtimeは次回tickで再読込する。schedulerがすでにstaleなら、panel / Startup restart後に適用する。
+MCP `get-bridge-diagnostics` は現在の設定、active / inactive instance、最新のscheduler incident、パネルの手動診断記録（`panelDiagnostic`）、debug log末尾を返す。設定ファイルをMCPから変更した場合、稼働中runtimeは次回tickで再読込する。
 
 verbose debug logがOFFでも、stale scheduler検出時の単発snapshot `ae_mcp_scheduler_diagnostic.json` は保存する。これは常時追記ログではなく、次回の原因切り分けに必要な最小情報だけを保持する。
 
@@ -62,7 +62,13 @@ verbose debug logがOFFでも、stale scheduler検出時の単発snapshot `ae_mc
 - command pollingとheartbeatは `repeat=true` の反復taskではなく、完了後に次回を登録するone-shot taskを使う。modal dialogや長時間のhost処理でcallbackが遅延しても、復帰後に1回だけ実行して次回を再登録する。
 - 独立した3秒周期のrepeating watchdogが、12秒を超えるcommand / heartbeatの停止や予約失敗を検出して世代を再作成する。通常のcommand処理もheartbeatを書き込むため、heartbeat専用callbackの進行は別に検査する。`heartbeatTickAgeMs` はcommand callback内でAEを占有した時間を除いた経過時間であり、長時間処理の直後を誤って停止と判定しない。
 - workspaceがScriptUI panelを復元した場合、panelは既存のStartup-owned runtimeへ診断UIとしてattachする。panelを閉じてもheadless runtimeは停止しない。
-- diagnostics panelのopen / refresh / activateとStartup bootstrap再評価はheartbeat ageを検査する。task IDだけ残ったstale runtimeは自動的にrestartする。
+- 既存runtimeにattachした診断パネルは、表示時・アクティブ化時・`Refresh Bridge Status` 押下時に状態を読み取って表示する。
+  Refreshは書き込める場合に `ae_mcp_panel_diagnostic.json` へ手動診断を記録する。runtimeの開始・再予約や要求の再送は行わない。
+- `Restart Bridge` は明示的な再起動操作。callback／要求の処理中、レンダー中、AE再開直後の猶予中は保留される。`Rescheduled` はタスクの再予約を示すので、その後のtickの進行を確認する。
+- `aeMcpBridgeStop()` で停止したruntimeはRefreshやwatchdogでは再開しない。`aeMcpBridgeStart()` / `aeMcpBridgeRestart()` の明示呼び出しやStartup bootstrapの再評価では、保留条件に該当しなければ開始できる。
+  稼働中のruntimeに対するStartup bootstrapの再評価は `ensureHealthy` を呼ぶ。稼働中のruntimeがない状態でパネルを開くと、パネル用runtimeが起動し得る。
+- パネルに `Request: none` と表示されても、broker側の要求が確定したとは限らない。RefreshやRestartで未確定の要求は取り消されない。timeout後や結果が不明な場合は再送せず、元の `requestId` で保持結果を確認する。
+  [Windows AE2025の外部復旧](ae2025-native-recovery.md)も停止済みruntimeや実行状況が不明な要求には介入しない。broker予約と照合できる `pending` 要求は、予約を保持したままschedulerを再予約できる場合がある。
 - watchdogもAEの `scheduleTask` に依存する。起動時に全予約が失われた場合やAEが全scheduled scriptを拒否している間は、headlessの自己回復は保証できない。全tickが0のままの状態とwatchdogだけ進む状態を区別する。2026-10-22の調査・受入手順は [Startup停止調査](after-effects-startup-investigation-2026-10.md) を参照。
 - AEがmodal待ちを理由にscript入口で拒否すると、script内のtry/catch・診断書き込み・watchdogも実行されない。入口での拒否とcommand実行中の例外は区別する。command開始後のmodalエラーは部分的な処理完了を否定できないため、pendingへ戻さず相関付きerror resultを返す。結果公開失敗時の自動再実行も行わない。
 - headless modeでは権限警告dialogを出さない。heartbeatが無い場合はfile/network access設定、Startup/runtimeの配置、bootstrap stateを確認する。
@@ -113,7 +119,7 @@ AE 2025（25.6.5x3）のprocessとスクリプト実行環境は応答してい�
 
 停止時点ではscheduler event logが無効だったため、発火させた個別操作は確定できない。AEはmodal dialog待機中やrenderなどhostが制御を保持する処理中にscheduled scriptを実行できない。今回のAE 2025 processでは長時間のhost処理後も反復taskが復帰しなかった可能性が高い。
 
-対策として次を実装した。
+当時の対策として次を実装した。現在のパネル動作は [Recovery behavior](#recovery-behavior) を参照。
 
 1. `repeat=true` を廃止し、one-shot callbackの完了後に次回taskを登録する。
 2. `running` とtask IDだけでなくheartbeat age、callback登録、task IDを合わせてhealth判定する。
