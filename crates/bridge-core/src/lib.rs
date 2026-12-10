@@ -78,7 +78,11 @@ pub struct HostInstance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cep_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,6 +92,8 @@ pub struct HostInstance {
     pub result_file: String,
     pub last_heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_host_response_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_path: Option<String>,
@@ -95,6 +101,7 @@ pub struct HostInstance {
 
 pub fn is_websocket_instance(instance: &HostInstance) -> bool {
     instance.lifecycle_mode.as_deref() == Some("websocket")
+        || instance.transport.as_deref() == Some("websocket")
 }
 
 /// Rust API compatibility alias. New code should use [`HostInstance`].
@@ -154,6 +161,8 @@ pub struct RequestRecord {
     pub expires_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_before_ms: Option<i64>,
     #[serde(default, alias = "aeInstance", skip_serializing_if = "Option::is_none")]
     pub host_instance: Option<HostInstance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,6 +590,7 @@ impl BridgeClient {
             updated_at: created_at,
             expires_at: timestamp_after_seconds(retention_seconds),
             dispatched_at: None,
+            start_before_ms: None,
             host_instance,
             message: None,
             result: None,
@@ -914,7 +924,11 @@ impl BridgeClient {
 
     /// Atomically claim network dispatch against queued cancellation. Persist
     /// before sending any bytes so recovery never mistakes uncertain work for queued work.
-    pub fn claim_network_request(&self, request_id: &str) -> Result<RequestRecord> {
+    pub fn claim_network_request(
+        &self,
+        request_id: &str,
+        start_before_ms: Option<i64>,
+    ) -> Result<RequestRecord> {
         self.update_request_record(request_id, |record| {
             if is_terminal_request_status(&record.status) || record.dispatched_at.is_some() {
                 return false;
@@ -925,6 +939,7 @@ impl BridgeClient {
                 record.message = Some("Cancelled before dispatch.".into());
             } else {
                 record.dispatched_at = Some(record.updated_at.clone());
+                record.start_before_ms = start_before_ms;
                 if record.status != "timeout" {
                     record.status = "dispatched".into();
                 }
@@ -938,7 +953,12 @@ impl BridgeClient {
             if is_terminal_request_status(&record.status) { return false; }
             if record.status != "cancelRequested" { record.status = "unknown".into(); }
             record.updated_at = chrono_like_timestamp();
-            record.message = Some("WebSocket disconnected; execution may still be running. Waiting for the same UXP session to return its result. Do not resubmit.".into());
+            let extension = if record.host_instance.as_ref().is_some_and(|instance| instance.cep_session_id.is_some()) {
+                "AE CEP"
+            } else {
+                "UXP"
+            };
+            record.message = Some(format!("WebSocket disconnected; execution may still be running. Waiting for the same {extension} session to return its result. Do not resubmit."));
             true
         })
     }
@@ -960,6 +980,7 @@ impl BridgeClient {
             || target.host_id != instance.host_id
             || target.instance_id != instance.instance_id
             || target.runtime_id != instance.runtime_id
+            || target.cep_session_id != instance.cep_session_id
             || record.dispatched_at.is_none()
             || result["_requestId"] != request_id
             || result["_commandExecuted"] != record.command
@@ -971,6 +992,34 @@ impl BridgeClient {
             return Err(anyhow!(
                 "WebSocket result does not match its dispatched request/session"
             ));
+        }
+        if target.cep_session_id.is_some() {
+            if result["attemptId"] != request_id
+                || result["instanceId"] != target.instance_id
+                || result["runtimeId"].as_str() != target.runtime_id.as_deref()
+                || result["cepSessionId"].as_str() != target.cep_session_id.as_deref()
+                || record
+                    .start_before_ms
+                    .is_some_and(|deadline| result["startBeforeMs"].as_i64() != Some(deadline))
+            {
+                return Err(anyhow!(
+                    "AE CEP result does not match the dispatched attempt"
+                ));
+            }
+            if is_terminal_request_status(&record.status) && record.result.as_ref() != Some(&result)
+            {
+                return Err(anyhow!("AE CEP result conflicts with the retained result"));
+            }
+            if result.get("notStarted").is_some()
+                && (result["notStarted"] != true
+                    || result["status"] != "error"
+                    || !matches!(
+                        result["refusalReason"].as_str(),
+                        Some("stopped" | "expired" | "render-unavailable")
+                    ))
+            {
+                return Err(anyhow!("AE CEP refusal is missing pre-start evidence"));
+            }
         }
         let raw = serde_json::to_string(&result)?;
         if raw.len() as u64 > self.cfg.script_contract.max_result_bytes {
@@ -990,6 +1039,32 @@ impl BridgeClient {
     }
 
     pub fn unfinished_network_requests(&self) -> Result<Vec<RequestRecord>> {
+        self.network_requests(|record| !is_terminal_request_status(&record.status))
+    }
+
+    pub fn ae_cep_refusal_at(&self, instance: &HostInstance) -> Result<Option<String>> {
+        Ok(self
+            .network_requests(|record| {
+                record
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result["notStarted"] == true)
+                    && record.host_instance.as_ref().is_some_and(|target| {
+                        target.host_id == instance.host_id
+                            && target.instance_id == instance.instance_id
+                            && target.runtime_id == instance.runtime_id
+                            && target.cep_session_id == instance.cep_session_id
+                    })
+            })?
+            .into_iter()
+            .map(|record| record.updated_at)
+            .max())
+    }
+
+    fn network_requests(
+        &self,
+        include: impl Fn(&RequestRecord) -> bool,
+    ) -> Result<Vec<RequestRecord>> {
         let mut records = Vec::new();
         if !self.registry_dir().exists() {
             return Ok(records);
@@ -1000,7 +1075,7 @@ impl BridgeClient {
                 continue;
             }
             let record: RequestRecord = read_json_file_with_retry(&path)?;
-            if !is_terminal_request_status(&record.status)
+            if include(&record)
                 && record
                     .host_instance
                     .as_ref()
@@ -1366,6 +1441,12 @@ impl BridgeClient {
                 Ok(value) => value,
                 Err(_) => continue,
             };
+            if value["hostInstance"]["cepSessionId"].is_string()
+                && value["result"]["notStarted"] == true
+            {
+                // A refusal fences that AE runtime, even after broker restart or result expiry.
+                continue;
+            }
             if !value
                 .get("status")
                 .and_then(Value::as_str)
@@ -1967,13 +2048,16 @@ mod tests {
             current_request_id: None,
             bridge_runtime: "extendscript-startup".to_string(),
             lifecycle_mode: Some("startup-headless".to_string()),
+            transport: None,
             runtime_id: Some("runtime-test".to_string()),
+            cep_session_id: None,
             runtime_started_at: Some("2026-07-15T00:00:00Z".to_string()),
             capabilities: vec!["run-jsx".to_string()],
             bridge_root: cfg.bridge.root_dir.display().to_string(),
             command_file: dir.join("ae_command.json").display().to_string(),
             result_file: dir.join("ae_mcp_result.json").display().to_string(),
             last_heartbeat_at: chrono_like_timestamp(),
+            last_host_response_at: None,
             updated_at: None,
             heartbeat_path: Some(dir.join("heartbeat.json").display().to_string()),
         };

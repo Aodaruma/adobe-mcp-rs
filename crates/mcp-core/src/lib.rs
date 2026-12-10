@@ -301,6 +301,14 @@ pub struct ValidatedScriptFile {
     pub audit: ScriptFileAudit,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AeTransport {
+    #[default]
+    File,
+    CepWebsocket,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     #[serde(default = "default_host_id")]
@@ -316,6 +324,8 @@ pub struct AppConfig {
     pub result_retention_max_seconds: u64,
     #[serde(default = "default_instance_heartbeat_stale_ms")]
     pub instance_heartbeat_stale_ms: u64,
+    #[serde(default)]
+    pub ae_transport: AeTransport,
     /// Opt-in until the native recovery monitor passes interactive AE 2025 acceptance.
     #[serde(default)]
     pub ae_native_recovery_enabled: bool,
@@ -341,6 +351,7 @@ impl Default for AppConfig {
             result_retention_seconds: default_result_retention_seconds(),
             result_retention_max_seconds: default_result_retention_max_seconds(),
             instance_heartbeat_stale_ms: default_instance_heartbeat_stale_ms(),
+            ae_transport: AeTransport::File,
             ae_native_recovery_enabled: false,
             daemon_addr: default_daemon_addr(),
             log_level: default_log_level(),

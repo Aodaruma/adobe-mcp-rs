@@ -3,7 +3,7 @@ use bridge_core::BridgeClient;
 use mcp_core::{
     capabilities_value, effects_help_text, general_help_text, legacy_tool_replacement,
     prepare_script, prompt_messages, prompt_specs, tool_specs, validate_and_read_script_file,
-    AppConfig, AFTER_EFFECTS_HOST,
+    AeTransport, AppConfig, AFTER_EFFECTS_HOST,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -704,7 +704,13 @@ fn get_capabilities_tool(cfg: &AppConfig) -> Result<Value> {
     let instances =
         daemon_core::call_daemon(cfg, json!({ "op": "listInstances" }), cfg.result_timeout_ms)
             .unwrap_or_else(|error| json!({ "status": "offline", "error": error.to_string() }));
-    tool_json(capabilities_value(cfg, AFTER_EFFECTS_HOST, instances))
+    let mut capabilities = capabilities_value(cfg, AFTER_EFFECTS_HOST, instances);
+    if cfg.ae_transport == AeTransport::CepWebsocket {
+        capabilities["bridge"]["transport"] = json!("cep-websocket");
+        capabilities["bridge"]["supportedCommands"] = json!(["listCompositions"]);
+        capabilities["capabilities"] = json!(["script.result.retained", "host.instances"]);
+    }
+    tool_json(capabilities)
 }
 
 fn cancel_script_request_tool(cfg: &AppConfig, args: Value) -> Result<Value> {

@@ -23,6 +23,7 @@ var pendingResultReceipt = null;
 var fxDialogsSuppressed = false;
 var aeMcpBootstrapConfig = $.global.__adobeMcpBridgeBootstrapConfig || {};
 var aeMcpHeadless = aeMcpBootstrapConfig.headless === true;
+var aeMcpCepSession = aeMcpBootstrapConfig.cepSessionId;
 var aeMcpLifecycleMode = aeMcpHeadless ? "startup-headless" : "scriptui-panel";
 var aeMcpPreviousInstanceId = "";
 var aeMcpPreviousRuntime = null;
@@ -38,6 +39,14 @@ try {
             aeMcpPreviousState.running === true;
     }
 } catch (_previousRuntimeStateErr) {}
+
+// A CEP runtime owns this AE process until it exits, even after a manual stop.
+if (aeMcpPreviousRuntime && (aeMcpCepSession ||
+    aeMcpPreviousRuntime.lifecycleMode === "cep-headless")) return;
+if (aeMcpCepSession && (!aeMcpHeadless || typeof aeMcpCepSession !== "string" ||
+    !/^[A-Za-z0-9_-]{1,128}$/.test(aeMcpCepSession) ||
+    typeof aeMcpBootstrapConfig.bridgeRoot !== "string" ||
+    aeMcpBootstrapConfig.bridgeRoot.charAt(0) !== "/")) return;
 
 // Never replace a runtime while its request or scheduler callback is on stack.
 // AE can re-enter scripts during host operations; replacing it loses ownership
@@ -2861,6 +2870,7 @@ function logCommandCheckerState(key, message) {
 }
 
 function getBridgeFolderPath() {
+    if (aeMcpCepSession) return aeMcpBootstrapConfig.bridgeRoot;
     return Folder.myDocuments.fsName + "/ae-mcp-bridge";
 }
 
@@ -4675,6 +4685,108 @@ function deferRuntimeMutation() {
     if (getBridgeRuntimeHealth().callbackActive || isRenderQueueActive()) return true;
     observeSchedulerResume(new Date().getTime());
     return new Date().getTime() < watchdogResumeAfterMs;
+}
+
+function installCepReadBridge() {
+    bridgeInstanceId = "ae-cep-" + bridgeRuntimeId;
+    bridgeRuntimeRunning = true;
+    var runtime = {
+        lifecycleMode: "cep-headless",
+        getState: function () {
+            return {
+                running: bridgeRuntimeRunning,
+                instanceId: bridgeInstanceId,
+                runtimeId: bridgeRuntimeId,
+                lifecycleMode: "cep-headless",
+                callbackActive: isChecking
+            };
+        },
+        stop: function () {
+            bridgeRuntimeRunning = false;
+            return runtime.getState();
+        },
+        read: function (request) {
+            if ($.global.__adobeMcpBridgeRuntime !== runtime || isChecking ||
+                !request || request.instanceId !== bridgeInstanceId ||
+                request.runtimeId !== bridgeRuntimeId || request.sessionId !== aeMcpCepSession ||
+                typeof request.requestId !== "string" ||
+                !/^[A-Za-z0-9_-]{1,128}$/.test(request.requestId) ||
+                request.attemptId !== request.requestId || request.command !== "listCompositions" ||
+                (request.args != null && JSON.stringify(request.args) !== "{}") ||
+                typeof request.startBeforeMs !== "number" || !isFinite(request.startBeforeMs)) return "";
+            isChecking = true;
+            try {
+                var prior = readRequestReceipt(request.requestId, request.command);
+                if (prior) {
+                    return prior.phase === "finished" && prior.cepSessionId === aeMcpCepSession &&
+                        prior.runtimeId === bridgeRuntimeId && prior.attemptId === request.attemptId &&
+                        prior.startBeforeMs === request.startBeforeMs
+                        ? prior.result : "";
+                }
+                var reason = preStartRefusal(request);
+                var receipt = {
+                    requestId: request.requestId, command: request.command, phase: "claimed",
+                    attemptId: request.attemptId, cepSessionId: aeMcpCepSession, runtimeId: bridgeRuntimeId,
+                    startBeforeMs: request.startBeforeMs
+                };
+                writeAtomicTextFile(getRequestReceiptFile(request.requestId), JSON.stringify(receipt), true);
+                if (!reason) reason = preStartRefusal(request);
+                var result;
+                if (reason) {
+                    result = {status: "error", notStarted: true, refusalReason: reason.code, message: reason.message};
+                } else {
+                    try {
+                        result = JSON.parse(listCompositions());
+                        result.status = "success";
+                    } catch (error) {
+                        result = {status: "error", message: String(error)};
+                    }
+                }
+                result._requestId = request.requestId;
+                result._commandExecuted = request.command;
+                result.attemptId = request.attemptId;
+                result.instanceId = bridgeInstanceId;
+                result.runtimeId = bridgeRuntimeId;
+                result.cepSessionId = aeMcpCepSession;
+                result.startBeforeMs = request.startBeforeMs;
+                receipt.phase = "finished";
+                receipt.result = JSON.stringify(result);
+                writeAtomicTextFile(getRequestReceiptFile(request.requestId, true), JSON.stringify(receipt), true);
+                return receipt.result;
+            } catch (_receiptError) {
+                // Claim-only or unwritable evidence is not proof that execution did not start.
+                return "";
+            } finally {
+                isChecking = false;
+            }
+        }
+    };
+
+    function preStartRefusal(request) {
+        if (!bridgeRuntimeRunning || $.global.__adobeMcpBridgeRuntime !== runtime) {
+            return {code: "stopped", message: "AE CEP runtime is stopped"};
+        }
+        if (new Date().getTime() >= request.startBeforeMs) {
+            return {code: "expired", message: "AE start deadline expired"};
+        }
+        try {
+            if (!app.project || !app.project.renderQueue ||
+                app.project.renderQueue.rendering !== false) {
+                return {code: "render-unavailable", message: "AE render state is busy or unknown"};
+            }
+        } catch (_renderError) {
+            return {code: "render-unavailable", message: "AE render state is unknown"};
+        }
+        return null;
+    }
+
+    $.global.__adobeMcpBridgeRuntime = runtime;
+    $.global.aeMcpBridgeStop = runtime.stop;
+}
+
+if (aeMcpBootstrapConfig.cepSessionId) {
+    installCepReadBridge();
+    return;
 }
 
 applyDebugLogConfig(readDebugLogConfig());
