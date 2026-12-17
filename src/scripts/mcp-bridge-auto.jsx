@@ -34,8 +34,10 @@ try {
     if (aeMcpPreviousRuntime && aeMcpPreviousRuntime.getState) {
         aeMcpPreviousState = aeMcpPreviousRuntime.getState();
         aeMcpPreviousInstanceId = aeMcpPreviousState.instanceId || "";
+        // A stopped owner still accepts an explicit Restart. Do not replace it
+        // with a new auto-running fallback when the workspace restores a panel.
         aeMcpAttachExistingRuntime = !aeMcpHeadless &&
-            aeMcpPreviousState.running === true;
+            (aeMcpPreviousState.running === true || !!aeMcpPreviousRuntime.stoppedAt);
     }
 } catch (_previousRuntimeStateErr) {}
 
@@ -188,6 +190,18 @@ function attachDiagnosticsPanel(runtime) {
 }
 
 if (aeMcpAttachExistingRuntime) {
+    // Only the fallback's own script re-entry is a recovery entrance. Keep
+    // Startup diagnostics, activation and Refresh observation-only.
+    if (aeMcpPreviousState.running === true &&
+        aeMcpPreviousState.lifecycleMode === "scriptui-panel" &&
+        aeMcpPreviousState.schedulerHealthy === false &&
+        aeMcpPreviousRuntime.ensureHealthy) {
+        try {
+            aeMcpPreviousRuntime.ensureHealthy({ reason: "panel-script-reentry" });
+        } catch (_panelRecoveryError) {
+            // Keep diagnostics and manual Restart available if AE rejects scheduling.
+        }
+    }
     attachDiagnosticsPanel(aeMcpPreviousRuntime);
     return;
 }

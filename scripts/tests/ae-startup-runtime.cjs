@@ -402,17 +402,129 @@ function fixture(options = {}) {
         }
         now = Math.max(now, end);
     }
-    evaluate(startupPath);
+    if (!options.panelOwned) evaluate(startupPath);
+    function openPanel() {
+        const controls = new Map();
+        function add(type, bounds, text) {
+            const control = { add, text, enabled: true, preferredSize: {}, minimumSize: {} };
+            controls.set(text, control);
+            return control;
+        }
+        const panel = { add, controls, layout: { layout() {} }, center() {}, show() {}, update() {} };
+        context.Window = function () { return panel; };
+        evaluate(runtimePath);
+        return panel;
+    }
+    if (options.panelOwned) openPanel();
     const state = () => context.$.global.__adobeMcpBridgeRuntime.getState();
     const heartbeatPath = () => bridgeRoot + '/instances/' + state().instanceId + '/heartbeat.json';
     return {
-        files, tasks, context, advance, evaluate, state, rejected,
+        files, tasks, context, advance, evaluate, state, rejected, openPanel,
         setModal: value => { modal = value; },
         read: name => JSON.parse(files.get(name)),
         heartbeat: () => JSON.parse(files.get(heartbeatPath())),
         elapse: milliseconds => { now += milliseconds; },
     };
 }
+
+test('panel script re-entry recovers lost panel-owned schedules once after resume grace', () => {
+    const f = fixture({ panelOwned: true });
+    f.advance(9000);
+    const before = f.state();
+    assert.equal(before.lifecycleMode, 'scriptui-panel');
+    const oldTasks = [...f.tasks.values()];
+    f.tasks.clear();
+    f.elapse(120000);
+    queueAuditCommand(f, 'panel-reentry', '$.global.__runs = ($.global.__runs || 0) + 1;');
+    f.openPanel();
+    f.openPanel();
+    assert.equal(f.tasks.size, 1, 'only the shared resume probe is scheduled');
+    f.advance(2999);
+    assert.equal(f.state().runtimeId, before.runtimeId);
+    assert.equal(f.context.__runs, undefined);
+    f.advance(1);
+    assert.notEqual(f.state().runtimeId, before.runtimeId);
+    assert.equal(f.state().instanceId, before.instanceId);
+    for (const task of oldTasks) vm.runInContext(task.code, f.context);
+    assert.equal(f.context.__runs, undefined);
+    f.advance(9000);
+    assert.equal(f.context.__runs, 1);
+    assert.equal(f.read(f.heartbeat().resultFile)._requestId, 'panel-reentry');
+    assert.equal(f.state().schedulerRecoveryCount, 1);
+    assert(f.state().schedulerReady && f.state().healthy);
+    assert.equal(f.tasks.size, 3);
+});
+
+test('panel script re-entry preserves pause and never replays an unresolved claim', () => {
+    const f = fixture({ panelOwned: true });
+    f.advance(9000);
+    f.context.__adobeMcpBridgeRuntime.setAutoRunEnabled(false);
+    f.tasks.clear();
+    f.elapse(20000);
+    const { requestId, command } = queueAuditCommand(f, 'panel-claim', '$.global.__runs = 1;');
+    const folder = path.posix.dirname(f.heartbeat().commandFile) + '/request-receipts';
+    const claim = JSON.stringify({ requestId, command, phase: 'claimed' });
+    f.files.set(`${folder}/${requestId}.json`, claim);
+    const panel = f.openPanel();
+    f.advance(9000);
+    assert.equal(f.state().schedulerRecoveryCount, 1);
+    assert.equal(f.read(f.heartbeat().commandFile).status, 'pending');
+    const toggle = panel.controls.get('Auto-run commands');
+    toggle.value = true;
+    toggle.onClick();
+    f.advance(6000);
+    assert.equal(f.context.__runs, undefined);
+    assert.equal(f.files.get(`${folder}/${requestId}.json`), claim);
+    const result = f.read(f.heartbeat().resultFile);
+    assert.equal(result._requestId, requestId);
+    assert.equal(result.outcomeUnknown, true);
+});
+
+test('panel script re-entry lets overdue callbacks resume and tolerates probe rejection', () => {
+    const f = fixture({ panelOwned: true });
+    f.advance(9000);
+    const before = f.state();
+    f.elapse(20000);
+    const schedule = f.context.app.scheduleTask;
+    f.context.app.scheduleTask = () => { throw new Error('scheduler unavailable'); };
+    const panel = f.openPanel();
+    assert(panel.controls.get('Restart Bridge').onClick);
+    assert.equal(f.tasks.size, 3);
+    f.context.app.scheduleTask = schedule;
+    f.openPanel();
+    f.advance(9000);
+    assert.equal(f.state().runtimeId, before.runtimeId);
+    assert.equal(f.state().schedulerRecoveryCount, 0);
+    assert(f.state().healthy);
+    assert.equal(f.tasks.size, 3);
+});
+
+test('panel observation leaves stale schedules alone; only fallback script re-entry can recover', () => {
+    for (const panelOwned of [true, false]) {
+        const f = fixture({ panelOwned });
+        f.advance(9000);
+        const before = f.state();
+        const panel = f.openPanel();
+        f.tasks.clear();
+        f.elapse(20000);
+        panel.onActivate();
+        panel.controls.get('Refresh Bridge Status').onClick();
+        if (!panelOwned) f.openPanel();
+        assert.equal(f.tasks.size, 0);
+        f.context.app.project.renderQueue.rendering = true;
+        f.openPanel();
+        assert.equal(f.tasks.size, 0);
+        f.context.app.project.renderQueue.rendering = false;
+        f.context.aeMcpBridgeStop();
+        const stoppedPanel = f.openPanel();
+        assert.equal(f.state().runtimeId, before.runtimeId);
+        assert.equal(f.state().running, false);
+        assert.equal(f.tasks.size, 0);
+        stoppedPanel.controls.get('Restart Bridge').onClick();
+        assert.equal(f.state().running, true);
+        assert.equal(f.tasks.size, 3);
+    }
+});
 
 test('heartbeat storage failure does not restart a progressing scheduler', () => {
     const f = fixture();

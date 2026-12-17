@@ -58,15 +58,16 @@ verbose debug logがOFFでも、stale scheduler検出時の単発snapshot `ae_mc
 ## Recovery behavior
 
 - file bridgeなのでdaemonとの常時socket接続は持たない。AEとdaemonの起動順に関係なく、daemonは更新中のheartbeatを再検出する。
-- runtime再評価時は旧taskをcancelする。旧callbackが残ってもgeneration ID不一致でcommand処理を行わない。
+- runtimeの世代を置き換えるときは旧taskをcancelする。旧callbackが残ってもgeneration ID不一致でcommand処理を行わない。
 - command pollingとheartbeatは `repeat=true` の反復taskではなく、完了後に次回を登録するone-shot taskを使う。modal dialogや長時間のhost処理でcallbackが遅延しても、復帰後に1回だけ実行して次回を再登録する。
 - 独立した3秒周期のrepeating watchdogが、12秒を超えるcommand / heartbeatの停止や予約失敗を検出して世代を再作成する。通常のcommand処理もheartbeatを書き込むため、heartbeat専用callbackの進行は別に検査する。`heartbeatTickAgeMs` はcommand callback内でAEを占有した時間を除いた経過時間であり、長時間処理の直後を誤って停止と判定しない。
 - workspaceがScriptUI panelを復元した場合、panelは既存のStartup-owned runtimeへ診断UIとしてattachする。panelを閉じてもheadless runtimeは停止しない。
+- パネルから起動した `scriptui-panel` runtimeでは、パネルのJSX自体が再評価された時に限り、稼働中かつ `schedulerHealthy: false` なら既存の `ensureHealthy` を呼ぶ。長い中断後は3秒の復帰猶予を置き、既存の確認用one-shotで進行を再判定する。旧予約が失われても新しい予約が動く場合に有効で、ドック操作だけでJSXが再評価される保証はない。
 - 既存runtimeにattachした診断パネルは、表示時・アクティブ化時・`Refresh Bridge Status` 押下時に状態を読み取って表示する。
   Refreshは書き込める場合に `ae_mcp_panel_diagnostic.json` へ手動診断を記録する。runtimeの開始・再予約や要求の再送は行わない。
 - `Restart Bridge` は明示的な再起動操作。callback／要求の処理中、レンダー中、AE再開直後の猶予中は保留される。`Rescheduled` はタスクの再予約を示すので、その後のtickの進行を確認する。
-- `aeMcpBridgeStop()` で停止したruntimeはRefreshやwatchdogでは再開しない。`aeMcpBridgeStart()` / `aeMcpBridgeRestart()` の明示呼び出しやStartup bootstrapの再評価では、保留条件に該当しなければ開始できる。
-  稼働中のruntimeに対するStartup bootstrapの再評価は `ensureHealthy` を呼ぶ。稼働中のruntimeがない状態でパネルを開くと、パネル用runtimeが起動し得る。
+- `aeMcpBridgeStop()` で停止したruntimeはRefresh、watchdog、パネルJSXの再評価では再開しない。`Restart Bridge`、`aeMcpBridgeStart()` / `aeMcpBridgeRestart()` の明示呼び出しやStartup bootstrapの再評価では、保留条件に該当しなければ開始できる。
+  稼働中のruntimeに対するStartup bootstrapの再評価は `ensureHealthy` を呼ぶ。既存runtimeがない状態でパネルを開くと、パネル用runtimeが起動し得る。
 - パネルに `Request: none` と表示されても、broker側の要求が確定したとは限らない。RefreshやRestartで未確定の要求は取り消されない。timeout後や結果が不明な場合は再送せず、元の `requestId` で保持結果を確認する。
   [Windows AE2025の外部復旧](ae2025-native-recovery.md)も停止済みruntimeや実行状況が不明な要求には介入しない。broker予約と照合できる `pending` 要求は、予約を保持したままschedulerを再予約できる場合がある。
 - watchdogもAEの `scheduleTask` に依存する。起動時に全予約が失われた場合やAEが全scheduled scriptを拒否している間は、headlessの自己回復は保証できない。全tickが0のままの状態とwatchdogだけ進む状態を区別する。2026-10-22の調査・受入手順は [Startup停止調査](after-effects-startup-investigation-2026-10.md) を参照。
