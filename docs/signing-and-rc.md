@@ -132,9 +132,10 @@ unsigned modeと判定されたOSでは、公開するすべての成果物名�
 
 1. RCでは`vX.Y.Z-rcN`、GAでは`vX.Y.Z`タグを作成してpush
 2. `RC Release` workflow を確認
-3. 生成物（Windows/macOS）をダウンロード
+3. GitHub Releasesの下書きから生成物（Windows/macOS）をダウンロード
 4. signed modeでは署名/公証が完了したことを確認
 5. いずれかのOSがunsigned modeの場合は、該当OSの成果物名にある`-unsigned`、リリースノートの警告、Issue #31への参照を確認
+6. [リリースチェックリストのApple Silicon確認](release-checklist.md#apple-siliconでの公開前確認)に合格後、管理者がGitHub上で下書きを公開する。タグのpushだけでは公開しない。
 
 ## 6. 注意事項
 

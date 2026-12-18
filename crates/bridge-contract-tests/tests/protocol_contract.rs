@@ -357,7 +357,6 @@ fn tag_release_requires_complete_signing_secret_groups_and_labels_unsigned_asset
         "Microsoft Defender SmartScreen",
         "#31",
         "<!-- unsigned-artifacts-warning -->",
-        "--verify-tag",
         "--notes-file \"$notes_file\"",
     ] {
         assert!(
@@ -365,6 +364,14 @@ fn tag_release_requires_complete_signing_secret_groups_and_labels_unsigned_asset
             "tag release workflow is missing unsigned release-note contract: {required}"
         );
     }
+}
+
+#[test]
+fn tag_release_creates_a_draft_without_updating_existing_releases() {
+    let workflow = include_str!("../../../.github/workflows/rc-release.yml");
+    assert!(workflow.contains("--draft --verify-tag"));
+    assert!(!workflow.contains("gh release edit"));
+    assert!(!workflow.contains("gh release upload"));
 }
 
 fn run_command(

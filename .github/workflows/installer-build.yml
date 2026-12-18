@@ -36,7 +36,9 @@ jobs:
           path: dist/windows/*
 
   macos-installer:
-    runs-on: macos-15
+    # Restore the Apple Silicon builder when hosted capacity recovers.
+    # runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v6

@@ -7,7 +7,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: rc-release-${{ github.ref }}
 
 jobs:
   verify-tag-source:
@@ -124,7 +127,9 @@ jobs:
   macos-rc:
     needs: verify-tag-source
     if: ${{ needs.verify-tag-source.outputs.on_main == 'true' }}
-    runs-on: macos-15
+    # Build both targets on Intel; run the Apple Silicon acceptance check before publishing.
+    # runs-on: macos-15
+    runs-on: macos-15-intel
     outputs:
       signing_mode: ${{ steps.signing.outputs.mode }}
     env:
@@ -206,13 +211,15 @@ jobs:
           name: macos-rc-artifacts
           path: dist/macos/*
 
-  create-release:
+  create-draft-release:
     needs:
       - verify-tag-source
       - windows-rc
       - macos-rc
     if: ${{ needs.verify-tag-source.outputs.on_main == 'true' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Windows artifacts
         uses: actions/download-artifact@v8
@@ -226,7 +233,7 @@ jobs:
           name: macos-rc-artifacts
           path: dist/release/macos
 
-      - name: Create or update GitHub Release
+      - name: Create draft GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -237,6 +244,12 @@ jobs:
 
           tag="${GITHUB_REF_NAME}"
           repo="${GITHUB_REPOSITORY}"
+
+          existing_tags="$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$tag" <<< "$existing_tags"; then
+            echo "::notice::A release already exists for $tag. Leaving its notes and assets unchanged."
+            exit 0
+          fi
 
           # Collect only distributable artifacts (exclude intermediate files like stage/pkgroot).
           mapfile -t files < <(
@@ -278,13 +291,9 @@ jobs:
             printf 'Release %s.\n' "$tag" >> "$notes_file"
           fi
 
-          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$repo" --title "$tag" --notes-file "$notes_file"
-            gh release upload "$tag" "${files[@]}" --clobber --repo "$repo"
-          else
-            create_args=(release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --title "$tag" --notes-file "$notes_file")
-            if [[ "$tag" == *"-rc"* ]]; then
-              create_args+=(--prerelease)
-            fi
-            gh "${create_args[@]}"
+          create_args=(release create "$tag" "${files[@]}" --repo "$repo" --draft --verify-tag --title "$tag" --notes-file "$notes_file")
+          if [[ "$tag" == *"-rc"* ]]; then
+            create_args+=(--prerelease)
           fi
+          gh "${create_args[@]}"
+          echo "Test the draft assets on Apple Silicon before publishing. See docs/release-checklist.md." >> "$GITHUB_STEP_SUMMARY"

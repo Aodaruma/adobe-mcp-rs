@@ -41,7 +41,9 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS
-            os: macos-15
+            # Restore os: macos-15 for Apple Silicon CI once capacity recovers.
+            # os: macos-15
+            os: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v6
